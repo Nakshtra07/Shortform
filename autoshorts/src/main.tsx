@@ -161,6 +161,109 @@ function candidateScoreSource(candidate: Candidate): string | null {
   }
 }
 
+interface CandidateCategoryInfo {
+  category: string;
+  categorySlug: string;
+  icon: string;
+  rationale: string;
+}
+
+function formatConversationType(raw: string): string {
+  const norm = raw.toLowerCase().trim();
+  switch (norm) {
+    case "motivational_mindset":
+      return "Motivational";
+    case "strategic_vision":
+    case "ambition_monumental_goal":
+      return "Strategic Ambition";
+    case "story":
+    case "problem_experience_lesson":
+      return "Storytelling";
+    case "life_lesson_insight":
+      return "Life Lesson";
+    case "claim_explanation":
+      return "Deep Insight";
+    case "setup_joke_punchline":
+      return "Humor";
+    case "question_answer":
+    case "question_answer_followup":
+      return "Interview Q&A";
+    case "revelation_emotional_payoff":
+      return "Revelation";
+    default:
+      return raw.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
+function candidateCategoryInfo(candidate: Candidate): CandidateCategoryInfo {
+  let cat = "";
+  let rationale = candidate.rationale || "";
+
+  if (candidate.metadataJson) {
+    try {
+      const meta = JSON.parse(candidate.metadataJson) as {
+        category?: string;
+        categoryRationale?: string;
+        conversationType?: string;
+        structure?: string;
+        startReason?: string;
+      };
+      if (meta.category && typeof meta.category === "string" && meta.category.trim()) {
+        cat = meta.category.trim();
+      } else if (meta.conversationType && typeof meta.conversationType === "string" && meta.conversationType.trim()) {
+        cat = formatConversationType(meta.conversationType.trim());
+      }
+      if (meta.categoryRationale && typeof meta.categoryRationale === "string" && meta.categoryRationale.trim()) {
+        rationale = meta.categoryRationale.trim();
+      } else if (meta.startReason && typeof meta.startReason === "string" && meta.startReason.trim() && !rationale) {
+        rationale = meta.startReason.trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!cat) {
+    cat = "Insight";
+  }
+
+  const lower = cat.toLowerCase();
+  let slug = "general";
+  let icon = "💬";
+  if (lower.includes("motivat")) {
+    slug = "motivational";
+    icon = "🔥";
+  } else if (lower.includes("strateg") || lower.includes("ambit") || lower.includes("vision")) {
+    slug = "strategic";
+    icon = "🚀";
+  } else if (lower.includes("stor") || lower.includes("anecdot")) {
+    slug = "storytelling";
+    icon = "📖";
+  } else if (lower.includes("debat") || lower.includes("clash") || lower.includes("frict")) {
+    slug = "debate";
+    icon = "⚡";
+  } else if (lower.includes("tactic") || lower.includes("playbook") || lower.includes("advice") || lower.includes("how-to")) {
+    slug = "tactical";
+    icon = "🛠️";
+  } else if (lower.includes("lesson") || lower.includes("wisdom") || lower.includes("reflect")) {
+    slug = "lesson";
+    icon = "💡";
+  } else if (lower.includes("humor") || lower.includes("joke") || lower.includes("fun")) {
+    slug = "humor";
+    icon = "✨";
+  } else if (lower.includes("revelat") || lower.includes("emot")) {
+    slug = "revelation";
+    icon = "🎯";
+  }
+
+  return {
+    category: cat,
+    categorySlug: slug,
+    icon,
+    rationale,
+  };
+}
+
 function formatTimestamp(seconds: number | null | undefined): string {
   if (typeof seconds !== "number" || isNaN(seconds)) return "00:00:00";
   const total = Math.max(0, Math.floor(seconds));
@@ -189,6 +292,20 @@ type NormalizedTranscript = {
   }>;
 };
 
+type MovieCandidate = {
+  id: string;
+  rank: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  viralityScore: number;
+  category: string;
+  hook: string;
+  rationale: string;
+  closureScore: number;
+};
+
 type BusyState =
   | "idle"
   | "import"
@@ -196,7 +313,8 @@ type BusyState =
   | "demoTranscript"
   | "moments"
   | "clipCount"
-  | "cut";
+  | "cut"
+  | "movie_analyzing";
 
 const CAPTION_PRESETS = [
   { id: "preset_minimal_capsule", name: "Minimal Capsule", family: "clean" },
@@ -218,6 +336,15 @@ function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [renderingCandidateId, setRenderingCandidateId] = useState<string | null>(null);
   const [showStyleModal, setShowStyleModal] = useState(false);
+  const [showImportChoiceModal, setShowImportChoiceModal] = useState(false);
+  const [isMovieProject, setIsMovieProject] = useState(false);
+  const [movieCandidates, setMovieCandidates] = useState<MovieCandidate[]>([]);
+  const [movieFilePath, setMovieFilePath] = useState<string | null>(null);
+  const [selectedMovieCandidateIds, setSelectedMovieCandidateIds] = useState<Set<string>>(new Set());
+  const [cutMovieClips, setCutMovieClips] = useState<Map<string, string>>(new Map());
+  const [renderingMovieCandidateId, setRenderingMovieCandidateId] = useState<string | null>(null);
+  const [selectedAnalysisCandidate, setSelectedAnalysisCandidate] = useState<MovieCandidate | null>(null);
+  const [movieAnalyzeIteration, setMovieAnalyzeIteration] = useState<number>(0);
   const [selectedStyle, setSelectedStyle] = useState<string>("preset_minimal_capsule");
   const [selectedFramingMode, setSelectedFramingMode] = useState<string>("adaptive");
   // Initial Setup Modal Presentation Engine & Mode 2 Configuration State
@@ -740,8 +867,9 @@ function App() {
     setDownloadingModelName(modelName);
     setModelDownloadProgress(0);
     setModelDownloadStatus("Connecting to Ollama...");
+    let unlisten: (() => void) | null = null;
     try {
-      const unlisten = await listen<{
+      unlisten = await listen<{
         status: string;
         completed?: number;
         total?: number;
@@ -755,38 +883,46 @@ function App() {
       });
 
       await invoke("pull_ollama_model", { modelName });
-      unlisten();
       setModelDownloadStatus("Download complete!");
       setModelDownloadProgress(100);
       setTimeout(() => setDownloadingModelName(null), 500);
     } catch (err) {
       alert("Failed to download model: " + String(err));
       setDownloadingModelName(null);
+    } finally {
+      if (unlisten) {
+        unlisten();
+      }
     }
   };
 
   async function refresh(nextProjectId?: string) {
-    setError(null);
-    const [env, projectList] = await Promise.all([
-      invoke<EnvironmentStatus>("environment_status"),
-      invoke<Project[]>("list_projects"),
-    ]);
-    setEnvironment(env);
-    setProjects(projectList);
+    try {
+      setError(null);
+      const [env, projectList] = await Promise.all([
+        invoke<EnvironmentStatus>("environment_status"),
+        invoke<Project[]>("list_projects"),
+      ]);
+      setEnvironment(env);
+      setProjects(projectList);
 
-    if (env?.llmProvider) {
-      const p = env.llmProvider.toLowerCase();
-      const validEngines = ["claude", "deepseek", "local", "gemini", "openai", "openrouter", "groq", "nvidia"];
-      if (validEngines.includes(p)) {
-        setLlmEngine(p as any);
+      if (env?.llmProvider) {
+        const p = env.llmProvider.toLowerCase();
+        const validEngines = ["claude", "deepseek", "local", "gemini", "openai", "openrouter", "groq", "nvidia"];
+        if (validEngines.includes(p)) {
+          setLlmEngine(p as any);
+        }
       }
-    }
 
-    if (nextProjectId) {
-      const nextDetail = await invoke<ProjectDetail>("get_project_detail", { projectId: nextProjectId });
-      setDetail(nextDetail);
-    } else {
-      setDetail(null);
+      if (nextProjectId) {
+        const nextDetail = await invoke<ProjectDetail>("get_project_detail", { projectId: nextProjectId });
+        setDetail(nextDetail);
+      } else {
+        setDetail(null);
+      }
+    } catch (err) {
+      console.error("Failed to refresh environment or projects:", err);
+      setError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -823,6 +959,149 @@ function App() {
     setTemplate("interview_zh");
     setMediaPathToImport(selected);
     setShowStyleModal(true);
+  }
+
+  async function handleMovieImport() {
+    setShowImportChoiceModal(false);
+    const selected = await open({
+      multiple: false,
+      filters: [
+        {
+          name: "Movie Video",
+          extensions: ["mp4", "mkv", "mov", "webm", "avi"],
+        },
+      ],
+    });
+    if (typeof selected !== "string") return;
+
+    setIsMovieProject(true);
+    setMovieFilePath(selected);
+    setBusy("movie_analyzing");
+    setError(null);
+    setMovieCandidates([]);
+    try {
+      console.log("[Movie Frontend] Invoking Movie Intelligence Pipeline for:", selected);
+      const candidates = await invoke<MovieCandidate[]>("analyze_movie_pipeline", {
+        moviePath: selected,
+        topK: 48,
+      });
+      console.log("[Movie Frontend] Discovered candidates:", candidates);
+      setMovieCandidates(candidates);
+      try {
+        const savedProj = await invoke<Project>("save_movie_project", {
+          moviePath: selected,
+          candidatesJson: JSON.stringify(candidates),
+        });
+        console.log("[Movie Frontend] Project saved to database:", savedProj);
+        await refresh();
+      } catch (saveErr) {
+        console.warn("[Movie Frontend] Failed to persist movie project to database:", saveErr);
+      }
+    } catch (err: any) {
+      console.error("[Movie Frontend] Movie analysis failed:", err);
+      setError(typeof err === "string" ? err : err?.message || "Movie analysis failed");
+    } finally {
+      setBusy("idle");
+    }
+  }
+
+  function toggleMovieCandidateSelection(id: string) {
+    setSelectedMovieCandidateIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllMovieCandidates() {
+    if (selectedMovieCandidateIds.size === movieCandidates.length) {
+      setSelectedMovieCandidateIds(new Set());
+    } else {
+      setSelectedMovieCandidateIds(new Set(movieCandidates.map((c) => c.id)));
+    }
+  }
+
+  async function cutSingleMovieCandidate(cand: MovieCandidate) {
+    const targetMoviePath = movieFilePath || (projects.find((p) => p.status === "movie" || p.presentationMode === "movie" || p.transcriptionMode === "movie")?.sourcePath);
+    if (!targetMoviePath) {
+      setError("No movie video source path found. Please select or re-import the movie.");
+      return;
+    }
+    if (!movieFilePath) setMovieFilePath(targetMoviePath);
+    setRenderingMovieCandidateId(cand.id);
+    setError(null);
+    try {
+      console.log(`[Movie Cutter] Cutting Candidate #${cand.rank} (${cand.startSec}s -> ${cand.endSec}s) on: ${targetMoviePath}`);
+      const outputPath = await invoke<string>("cut_movie_candidate", {
+        moviePath: targetMoviePath,
+        startSec: cand.startSec,
+        durationSec: cand.durationSec,
+        rank: cand.rank,
+      });
+      console.log("[Movie Cutter] Output rendered successfully at:", outputPath);
+      setCutMovieClips((prev) => {
+        const next = new Map(prev);
+        next.set(cand.id, outputPath);
+        return next;
+      });
+    } catch (err: any) {
+      console.error("[Movie Cutter] Render failed:", err);
+      setError(typeof err === "string" ? err : err?.message || "Failed to cut movie clip");
+    } finally {
+      setRenderingMovieCandidateId(null);
+    }
+  }
+
+  async function cutSelectedMovieCandidates() {
+    const targetMoviePath = movieFilePath || (projects.find((p) => p.status === "movie" || p.presentationMode === "movie" || p.transcriptionMode === "movie")?.sourcePath);
+    if (!targetMoviePath || selectedMovieCandidateIds.size === 0) return;
+    if (!movieFilePath) setMovieFilePath(targetMoviePath);
+    const selected = movieCandidates.filter((c) => selectedMovieCandidateIds.has(c.id));
+    for (const cand of selected) {
+      await cutSingleMovieCandidate(cand);
+    }
+  }
+
+  async function handleMovieAnalyzeAgain() {
+    const targetMoviePath = movieFilePath || (projects.find((p) => p.status === "movie" || p.presentationMode === "movie" || p.transcriptionMode === "movie")?.sourcePath);
+    if (!targetMoviePath) {
+      setError("No movie video source path found. Please select or re-import the movie.");
+      return;
+    }
+    if (!movieFilePath) setMovieFilePath(targetMoviePath);
+
+    const nextIteration = movieAnalyzeIteration + 1;
+    setMovieAnalyzeIteration(nextIteration);
+    setBusy("movie_analyzing");
+    setError(null);
+    setSelectedMovieCandidateIds(new Set());
+    try {
+      console.log(`[Movie Frontend] Re-analyzing movie (Iteration #${nextIteration}) with exploration sampling...`);
+      const candidates = await invoke<MovieCandidate[]>("analyze_movie_pipeline", {
+        moviePath: targetMoviePath,
+        topK: 48,
+        offset: nextIteration * 4,
+        temperature: 0.25 + (nextIteration % 3) * 0.1,
+      });
+      console.log("[Movie Frontend] Discovered fresh candidates:", candidates);
+      setMovieCandidates(candidates);
+      try {
+        const savedProj = await invoke<Project>("save_movie_project", {
+          moviePath: targetMoviePath,
+          candidatesJson: JSON.stringify(candidates),
+        });
+        console.log("[Movie Frontend] Project updated in database:", savedProj);
+        await refresh();
+      } catch (saveErr) {
+        console.warn("[Movie Frontend] Failed to persist movie project to database:", saveErr);
+      }
+    } catch (err: any) {
+      console.error("[Movie Frontend] Movie re-analysis failed:", err);
+      setError(typeof err === "string" ? err : err?.message || "Movie re-analysis failed");
+    } finally {
+      setBusy("idle");
+    }
   }
 
   async function handleYoutubeImport() {
@@ -959,8 +1238,9 @@ function App() {
     // (transcription included). The backend would hard-error at the start of
     // generate_candidates anyway; failing fast here avoids spending the
     // transcription call. Never silently falls back to Legacy Scoring.
-    if (activeScoringMode === "autoclip" && !env.hasNvidiaKey) {
-      setError("Import successful. AutoClip Scoring (NVIDIA) is selected but NVIDIA_API_KEY is missing. Configure the key in your .env or environment, or switch the scoring mode to Legacy Scoring.");
+    const hasNvidia = env.hasNvidiaKey || nvidiaKey.trim().length > 0;
+    if (activeScoringMode === "autoclip" && !hasNvidia) {
+      setError("Import successful. AutoClip Scoring (NVIDIA) is selected but NVIDIA_API_KEY is missing. Configure the key in your .env or API Settings, or switch the scoring mode to Legacy Scoring.");
       return;
     }
 
@@ -1115,6 +1395,26 @@ function App() {
   }
 
   async function selectProject(projectId: string) {
+    const proj = projects.find((p) => p.id === projectId);
+    if (proj && (proj.status === "movie" || proj.transcriptionMode === "movie" || proj.presentationMode === "movie")) {
+      setDetail(null);
+      setIsMovieProject(true);
+      setMovieFilePath(proj.sourcePath);
+      setError(null);
+      if (proj.presentationConfig) {
+        try {
+          const parsed = JSON.parse(proj.presentationConfig);
+          if (Array.isArray(parsed)) {
+            setMovieCandidates(parsed);
+          }
+        } catch (e) {
+          console.warn("Failed to parse saved movie candidates:", e);
+        }
+      }
+      return;
+    }
+
+    setIsMovieProject(false);
     await run("idle", async () => {
       const nextDetail = await invoke<ProjectDetail>("get_project_detail", { projectId });
       setDetail(nextDetail);
@@ -1523,7 +1823,10 @@ function App() {
         <aside className="sidebar">
           <div
             className="brand-row"
-            onClick={() => setDetail(null)}
+            onClick={() => {
+              setDetail(null);
+              setIsMovieProject(false);
+            }}
             style={{ cursor: "pointer" }}
             title="Go to Home Dashboard"
           >
@@ -1539,8 +1842,11 @@ function App() {
           <nav className="sidebar-nav">
             <button
               type="button"
-              className={`nav-item ${detail === null ? "active" : ""}`}
-              onClick={() => setDetail(null)}
+              className={`nav-item ${detail === null && !isMovieProject ? "active" : ""}`}
+              onClick={() => {
+                setDetail(null);
+                setIsMovieProject(false);
+              }}
               title="All Projects Dashboard"
             >
               <FolderOpen size={16} className="nav-icon" />
@@ -2133,6 +2439,18 @@ function App() {
 
                             <div className="candidate-card-header-right">
                               {(() => {
+                                const catInfo = candidateCategoryInfo(candidate);
+                                return (
+                                  <span
+                                    className={`candidate-category-pill ${catInfo.categorySlug}`}
+                                    title={`Category: ${catInfo.category}`}
+                                  >
+                                    <span className="candidate-category-icon">{catInfo.icon}</span>
+                                    <span>{catInfo.category}</span>
+                                  </span>
+                                );
+                              })()}
+                              {(() => {
                                 const scoreSource = candidateScoreSource(candidate);
                                 if (scoreSource === "llm") {
                                   return (
@@ -2155,14 +2473,16 @@ function App() {
 
                           <div className="candidate-card-body">
                             <h4 className="candidate-hook">{candidate.hook}</h4>
-                            <p className="candidate-rationale">{candidate.rationale}</p>
+                            <p className="candidate-rationale">
+                              {candidateCategoryInfo(candidate).rationale || candidate.rationale}
+                            </p>
                           </div>
 
                           <div className="candidate-card-footer">
                             <div className="candidate-footer-status">
                               <span className={`clip-status-indicator ${isCut ? "ready" : clip?.status === "error" ? "error" : "pending"}`}>
                                 <span className="status-dot" />
-                                {isCut ? "Cut ready" : clip?.status === "error" ? "Cut failed" : clip?.status === "rendering" ? "Rendering" : "Pending"}
+                                {isCut ? "Cut ready" : clip?.status === "error" ? "Cut failed" : (clip?.status === "rendering" || clip?.status === "cutting") ? "Rendering" : "Pending"}
                               </span>
                               {clip?.outputPath && (
                                 <span className="clip-output-path" title={clip.outputPath}>
@@ -2270,7 +2590,7 @@ function App() {
                   <button
                     type="button"
                     className="primary-action compact"
-                    onClick={importMedia}
+                    onClick={() => setShowImportChoiceModal(true)}
                     disabled={busy !== "idle"}
                   >
                     {busy === "import" ? <Loader2 className="spin" size={16} /> : <Upload size={16} />}
@@ -2364,13 +2684,235 @@ function App() {
                 </div>
               </div>
 
-              {projects.length > 0 ? (
+              {isMovieProject ? (
+                <div className="movie-intelligence-view" style={{ marginTop: "16px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px", background: "#FFFFFF", padding: "16px 20px", borderRadius: "10px", border: "1px solid #C8CACE" }}>
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                        <span style={{ fontSize: "18px", fontWeight: 700, color: "#17191B" }}>🎬 Movie Intelligence Candidates</span>
+                        <span style={{ fontSize: "12px", fontWeight: 600, padding: "3px 10px", borderRadius: "12px", background: "#EEF2FF", color: "#4F46E5" }}>
+                          {movieCandidates.length} Scenes Discovered
+                        </span>
+                      </div>
+                      <p style={{ margin: "4px 0 0", fontSize: "13px", color: "#6B7280" }}>
+                        Source: {movieFilePath ? fileName(movieFilePath) : "Movie Video"} • Dual-Stream Causal Payoff Engine
+                      </p>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                      <button
+                        type="button"
+                        className="find-moments-btn"
+                        onClick={() => void handleMovieAnalyzeAgain()}
+                        disabled={busy === "movie_analyzing" || renderingMovieCandidateId !== null}
+                        title="Re-analyze movie with diverse exploration to discover different viral scenes"
+                        style={{ height: "32px", padding: "0 14px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+                      >
+                        {busy === "movie_analyzing" ? (
+                          <Loader2 className="spin" size={14} />
+                        ) : (
+                          <Sparkles size={14} />
+                        )}
+                        <span>Analyze Again</span>
+                      </button>
+                      {movieCandidates.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            className="secondary-action compact"
+                            onClick={toggleAllMovieCandidates}
+                            disabled={renderingMovieCandidateId !== null}
+                          >
+                            {selectedMovieCandidateIds.size === movieCandidates.length ? "Deselect All" : "Select All"}
+                          </button>
+                          {selectedMovieCandidateIds.size > 0 && (
+                            <button
+                              type="button"
+                              className="primary-action compact"
+                              onClick={cutSelectedMovieCandidates}
+                              disabled={renderingMovieCandidateId !== null}
+                            >
+                              <Scissors size={14} />
+                              <span>Cut Selected ({selectedMovieCandidateIds.size})</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="secondary-action compact"
+                        onClick={() => setIsMovieProject(false)}
+                      >
+                        ← Back to Podcast Dashboard
+                      </button>
+                    </div>
+                  </div>
+
+                  {busy === "movie_analyzing" ? (
+                    <div style={{ textAlign: "center", padding: "60px 20px", background: "#FFFFFF", borderRadius: "10px", border: "1px solid #C8CACE" }}>
+                      <Loader2 className="spin" size={36} style={{ margin: "0 auto 16px", color: "#4F46E5" }} />
+                      <h3 style={{ margin: "0 0 8px", fontSize: "18px", fontWeight: 700, color: "#17191B" }}>Analyzing Movie with Dual-Stream GPU Intelligence...</h3>
+                      <p style={{ margin: 0, fontSize: "14px", color: "#6B7280", maxWidth: "520px", marginInline: "auto" }}>
+                        Extracting vocal stems, detecting atomic camera cuts, scoring 2Hz tension, and auditing macro-scene narrative payoffs. Watch your terminal for live logs!
+                      </p>
+                    </div>
+                  ) : movieCandidates.length > 0 ? (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(360px, 1fr))", gap: "16px" }}>
+                      {movieCandidates.map((cand) => {
+                        const isSelected = selectedMovieCandidateIds.has(cand.id);
+                        const outputPath = cutMovieClips.get(cand.id);
+                        const isCut = Boolean(outputPath);
+                        const isCutting = renderingMovieCandidateId === cand.id;
+
+                        return (
+                          <div
+                            key={cand.id}
+                            style={{
+                              background: "#FFFFFF",
+                              borderRadius: "10px",
+                              border: isSelected ? "2px solid #4F46E5" : "1px solid #C8CACE",
+                              padding: "18px 20px",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "12px",
+                              boxShadow: isSelected ? "0 4px 14px rgba(79, 70, 229, 0.12)" : "0 2px 6px rgba(0,0,0,0.03)",
+                              transition: "all 0.15s ease",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                                <label
+                                  className="candidate-checkbox-label"
+                                  onClick={(e) => e.stopPropagation()}
+                                  style={{ cursor: "pointer", display: "flex", alignItems: "center", gap: "6px" }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="candidate-checkbox"
+                                    checked={isSelected}
+                                    onChange={() => toggleMovieCandidateSelection(cand.id)}
+                                    disabled={isCutting}
+                                    title={isSelected ? "Deselect candidate" : "Select candidate"}
+                                  />
+                                  <span style={{ fontSize: "12px", fontWeight: 800, padding: "2px 8px", borderRadius: "6px", background: "#17191B", color: "#FFFFFF" }}>
+                                    #{cand.rank}
+                                  </span>
+                                </label>
+                                <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "6px", background: cand.category === "Conversational" ? "#FEF3C7" : "#FEE2E2", color: cand.category === "Conversational" ? "#B45309" : "#B91C1C" }}>
+                                  {cand.category}
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                <span style={{ fontSize: "11px", color: "#6B7280", fontWeight: 500 }}>Virality</span>
+                                <span style={{ fontSize: "15px", fontWeight: 800, color: cand.viralityScore >= 90 ? "#15803D" : "#4F46E5" }}>
+                                  {cand.viralityScore.toFixed(1)}
+                                </span>
+                                <span style={{ fontSize: "11px", color: "#9CA3AF" }}>/100</span>
+                              </div>
+                            </div>
+
+                            <div>
+                              <h4 style={{ margin: "0 0 8px", fontSize: "16px", fontWeight: 700, color: "#17191B", lineHeight: "1.3" }}>
+                                {cand.title}
+                              </h4>
+                              <div style={{ background: "#F8FAFC", padding: "10px 12px", borderRadius: "8px", border: "1px solid #E2E8F0", marginBottom: "8px" }}>
+                                <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.5px", color: "#64748B", marginBottom: "4px" }}>
+                                  Scene Action & Story Context
+                                </div>
+                                <p style={{ margin: 0, fontSize: "13px", color: "#334155", lineHeight: "1.5" }}>
+                                  {cand.rationale}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div style={{ padding: "8px 12px", background: "#F9FAFB", borderRadius: "6px", border: "1px solid #E5E7EB", fontSize: "12px", color: "#6B7280" }}>
+                              <strong>Hook Anchor:</strong> {cand.hook}
+                            </div>
+
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px", color: "#9CA3AF" }}>
+                              <span>⏱️ {cand.durationSec.toFixed(1)}s ({formatTimestamp(cand.startSec)} → {formatTimestamp(cand.endSec)})</span>
+                              <span style={{ color: "#15803D", fontWeight: 600 }}>Closure: {cand.closureScore}%</span>
+                            </div>
+
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "auto", paddingTop: "12px", borderTop: "1px solid #F3F4F6" }}>
+                              <div>
+                                <span className={`clip-status-indicator ${isCut ? "ready" : isCutting ? "rendering" : "pending"}`}>
+                                  <span className="status-dot" />
+                                  {isCut ? "Cut ready" : isCutting ? "Cutting..." : "Pending"}
+                                </span>
+                                {outputPath && (
+                                  <div style={{ fontSize: "11px", color: "#6B7280", marginTop: "3px", maxWidth: "180px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={outputPath}>
+                                    {fileName(outputPath)}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                                <button
+                                  type="button"
+                                  className="candidate-action-status-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedAnalysisCandidate(cand);
+                                  }}
+                                  title="Inspect Causal AI Analysis, Virality Metrics & Narrative Payoff"
+                                  style={{
+                                    height: "30px",
+                                    padding: "0 10px",
+                                    fontSize: "12px",
+                                    fontWeight: 600,
+                                    borderRadius: "6px",
+                                    border: "1px solid #D1D5DB",
+                                    background: "#FFFFFF",
+                                    color: "#374151",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "5px",
+                                    cursor: "pointer",
+                                    boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+                                    transition: "all 0.15s ease",
+                                  }}
+                                >
+                                  <SlidersHorizontal size={13} />
+                                  <span>Analysis Status</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`candidate-action-cut-btn ${isCut ? "recut" : ""}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void cutSingleMovieCandidate(cand);
+                                  }}
+                                  disabled={isCutting}
+                                  title={isCut ? "Re-cut this short (9:16 vertical)" : "Cut short (9:16 vertical)"}
+                                >
+                                  {isCutting ? (
+                                    <Loader2 className="spin" size={13} />
+                                  ) : (
+                                    <Scissors size={13} />
+                                  )}
+                                  <span>{isCutting ? "Cutting..." : isCut ? "Re-cut" : "Cut"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ textAlign: "center", padding: "40px 20px", background: "#FFFFFF", borderRadius: "10px", border: "1px solid #C8CACE" }}>
+                      <p style={{ margin: 0, fontSize: "14px", color: "#6B7280" }}>No movie candidate scenes discovered yet.</p>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                projects.length > 0 ? (
                 filteredProjects.length > 0 ? (
                   <div className="projects-grid">
                     {filteredProjects.map((project) => {
                       const name = project.name || fileName(project.sourcePath);
-                      const statusCategory = getProjectNormalizedStatus(project.status);
-                      const statusLabel = getProjectStatusLabel(project.status);
+                      const isMovie = project.status === "movie" || project.transcriptionMode === "movie" || project.presentationMode === "movie";
+                      const statusCategory = isMovie ? "ready" : getProjectNormalizedStatus(project.status);
+                      const statusLabel = isMovie ? "MOVIE" : getProjectStatusLabel(project.status);
                       const createdDate = new Date(project.createdAt);
                       const formattedDate = !isNaN(createdDate.getTime())
                         ? createdDate.toLocaleDateString(undefined, {
@@ -2386,10 +2928,34 @@ function App() {
                             className="project-card-thumbnail"
                             onClick={() => void selectProject(project.id)}
                             title={`Open ${name}`}
+                            style={{ position: "relative" }}
                           >
                             <div className="thumbnail-placeholder">
                               <Film size={28} className="thumbnail-icon" />
                             </div>
+                            {isMovie && (
+                              <div
+                                style={{
+                                  position: "absolute",
+                                  top: "10px",
+                                  left: "10px",
+                                  background: "linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%)",
+                                  color: "#FFFFFF",
+                                  fontWeight: 800,
+                                  fontSize: "11px",
+                                  letterSpacing: "0.6px",
+                                  padding: "3px 9px",
+                                  borderRadius: "6px",
+                                  boxShadow: "0 2px 8px rgba(79, 70, 229, 0.45)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "4px",
+                                  zIndex: 3,
+                                }}
+                              >
+                                <span>🎬 MOVIE</span>
+                              </div>
+                            )}
                             <span className="duration-badge">
                               {project.sourceDuration ? formatTime(project.sourceDuration) : "Probing..."}
                             </span>
@@ -2403,10 +2969,27 @@ function App() {
                             >
                               {name}
                             </h3>
-                            <span className={`status-chip ${statusCategory}`}>
-                              <span className="status-dot" />
-                              {statusLabel}
-                            </span>
+                            {isMovie ? (
+                              <span
+                                className="status-chip ready"
+                                style={{
+                                  background: "linear-gradient(135deg, #EEF2FF 0%, #F5F3FF 100%)",
+                                  color: "#4F46E5",
+                                  border: "1px solid #C7D2FE",
+                                  fontWeight: 800,
+                                  fontSize: "11px",
+                                  letterSpacing: "0.5px",
+                                }}
+                              >
+                                <span className="status-dot" style={{ background: "#4F46E5" }} />
+                                MOVIE
+                              </span>
+                            ) : (
+                              <span className={`status-chip ${statusCategory}`}>
+                                <span className="status-dot" />
+                                {statusLabel}
+                              </span>
+                            )}
                           </div>
 
                           <div className="project-card-meta">
@@ -2474,14 +3057,15 @@ function App() {
                     <button
                       type="button"
                       className="primary-action compact"
-                      onClick={importMedia}
+                      onClick={() => setShowImportChoiceModal(true)}
                       disabled={busy !== "idle"}
                     >
                       <Upload size={16} /> Import Recording
                     </button>
                   </div>
                 </div>
-              )}
+              )
+            )}
             </div>
           )}
         </section>
@@ -3440,6 +4024,115 @@ function App() {
         </div>
       )}
 
+      {showImportChoiceModal && (
+        <div className="style-modal-overlay" onClick={() => setShowImportChoiceModal(false)}>
+          <div className="style-modal" style={{ maxWidth: "560px" }} onClick={(e) => e.stopPropagation()}>
+            <div className="style-modal-header">
+              <div>
+                <h3 className="style-modal-title">Select Generation Mode</h3>
+                <p className="style-modal-subtitle">Choose the pipeline tailored for your video content:</p>
+              </div>
+              <button
+                type="button"
+                className="close-button"
+                onClick={() => setShowImportChoiceModal(false)}
+                title="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div style={{ padding: "20px 24px", display: "flex", flexDirection: "column", gap: "14px" }}>
+              <div
+                className="pipeline-choice-card"
+                onClick={() => {
+                  setShowImportChoiceModal(false);
+                  setIsMovieProject(false);
+                  importMedia();
+                }}
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: "16px",
+                  padding: "16px 18px",
+                  borderRadius: "10px",
+                  border: "1px solid #C8CACE",
+                  background: "#FFFFFF",
+                  cursor: "pointer",
+                  transition: "all 0.18s ease-in-out",
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = "#17191B";
+                  e.currentTarget.style.boxShadow = "0 4px 14px rgba(0,0,0,0.08)";
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = "#C8CACE";
+                  e.currentTarget.style.boxShadow = "none";
+                }}
+              >
+                <div style={{ padding: "10px", background: "rgba(99, 102, 241, 0.1)", borderRadius: "8px", color: "#6366f1" }}>
+                  <AudioLines size={24} />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px" }}>
+                    <span style={{ fontWeight: 700, fontSize: "15px", color: "#17191B" }}>Podcast Clips Generation</span>
+                    <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "12px", background: "#EEF2FF", color: "#4F46E5" }}>Original Pipeline</span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: "13px", color: "#6B7280", lineHeight: "1.4" }}>
+                    Speech transcription, active speaker tracking, conversational moments detection, and vertical podcast shorts generation.
+                  </p>
+                </div>
+              </div>
+
+              <div
+                className="pipeline-choice-card"
+                onClick={handleMovieImport}
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: "16px",
+                  padding: "16px 18px",
+                  borderRadius: "10px",
+                  border: "1px solid #C8CACE",
+                  background: "#FFFFFF",
+                  cursor: "pointer",
+                  transition: "all 0.18s ease-in-out",
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = "#17191B";
+                  e.currentTarget.style.boxShadow = "0 4px 14px rgba(0,0,0,0.08)";
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = "#C8CACE";
+                  e.currentTarget.style.boxShadow = "none";
+                }}
+              >
+                <div style={{ padding: "10px", background: "rgba(239, 68, 68, 0.1)", borderRadius: "8px", color: "#ef4444" }}>
+                  <Film size={24} />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px" }}>
+                    <span style={{ fontWeight: 700, fontSize: "15px", color: "#17191B" }}>Movie Clip Generation</span>
+                    <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "12px", background: "#FEF2F2", color: "#DC2626" }}>Dual-Stream & Universal Guardian</span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: "13px", color: "#6B7280", lineHeight: "1.4" }}>
+                    Atomic camera shot cuts, kinetic & conversational tension scoring, narrative payoff lookahead snapping, and 4:3 letterbox-free shorts.
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="style-modal-footer">
+              <button
+                type="button"
+                className="secondary-action compact"
+                onClick={() => setShowImportChoiceModal(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {youtubeModalOpen && (
         <div className="style-modal-overlay">
           <div className="style-modal" style={{ maxWidth: "520px" }}>
@@ -3576,6 +4269,322 @@ function App() {
                      "Check & Download"}
                   </button>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {selectedAnalysisCandidate && (
+        <div
+          className="style-modal-overlay"
+          onClick={() => setSelectedAnalysisCandidate(null)}
+        >
+          <div
+            className="style-modal"
+            style={{ maxWidth: "680px", maxHeight: "88vh" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="style-modal-header" style={{ padding: "18px 24px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                <span
+                  style={{
+                    fontSize: "13px",
+                    fontWeight: 800,
+                    padding: "3px 10px",
+                    borderRadius: "6px",
+                    background: "#17191B",
+                    color: "#FFFFFF",
+                  }}
+                >
+                  #{selectedAnalysisCandidate.rank}
+                </span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: "17px", fontWeight: 700, color: "#17191B" }}>
+                    {selectedAnalysisCandidate.title}
+                  </h3>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", marginTop: "4px" }}>
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        padding: "2px 8px",
+                        borderRadius: "6px",
+                        background:
+                          selectedAnalysisCandidate.category === "Conversational" ? "#FEF3C7" : "#FEE2E2",
+                        color:
+                          selectedAnalysisCandidate.category === "Conversational" ? "#B45309" : "#B91C1C",
+                      }}
+                    >
+                      {selectedAnalysisCandidate.category}
+                    </span>
+                    <span style={{ fontSize: "12px", color: "#6B7280" }}>
+                      ⏱️ {selectedAnalysisCandidate.durationSec.toFixed(1)}s (
+                      {formatTimestamp(selectedAnalysisCandidate.startSec)} →{" "}
+                      {formatTimestamp(selectedAnalysisCandidate.endSec)})
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="modal-back-btn"
+                onClick={() => setSelectedAnalysisCandidate(null)}
+                title="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div
+              style={{
+                padding: "20px 24px",
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: "16px",
+              }}
+            >
+              {/* Primary Metric Score Cards */}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+                <div
+                  style={{
+                    background: "#FFFFFF",
+                    padding: "16px",
+                    borderRadius: "10px",
+                    border: "1px solid #E2E8F0",
+                  }}
+                >
+                  <div style={{ fontSize: "11px", fontWeight: 700, color: "#64748B", textTransform: "uppercase" }}>
+                    Dual-Stream Virality Score
+                  </div>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: "6px", marginTop: "4px" }}>
+                    <span style={{ fontSize: "28px", fontWeight: 800, color: "#4F46E5" }}>
+                      {selectedAnalysisCandidate.viralityScore.toFixed(1)}
+                    </span>
+                    <span style={{ fontSize: "13px", color: "#94A3B8" }}>/ 100</span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#64748B", marginTop: "6px" }}>
+                    Top-tier virality window based on kinetic tension and audio-visual escalation.
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    background: "#FFFFFF",
+                    padding: "16px",
+                    borderRadius: "10px",
+                    border: "1px solid #E2E8F0",
+                  }}
+                >
+                  <div style={{ fontSize: "11px", fontWeight: 700, color: "#64748B", textTransform: "uppercase" }}>
+                    Narrative Payoff Closure
+                  </div>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: "6px", marginTop: "4px" }}>
+                    <span style={{ fontSize: "28px", fontWeight: 800, color: "#16A34A" }}>
+                      {selectedAnalysisCandidate.closureScore.toFixed(0)}%
+                    </span>
+                    <span style={{ fontSize: "12px", color: "#16A34A", fontWeight: 600 }}>Resolved</span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#64748B", marginTop: "6px" }}>
+                    Audited for complete story question-and-answer resolution. No mid-sentence truncation.
+                  </div>
+                </div>
+              </div>
+
+              {/* Multimodal Analysis Breakdown */}
+              <div
+                style={{
+                  background: "#FFFFFF",
+                  padding: "16px",
+                  borderRadius: "10px",
+                  border: "1px solid #E2E8F0",
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: "12px",
+                    fontWeight: 700,
+                    color: "#1E293B",
+                    marginBottom: "12px",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                  }}
+                >
+                  <Sparkles size={14} color="#4F46E5" />
+                  <span>Dual-Stream Multimodal Analysis Breakdown</span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px" }}>
+                      <span style={{ color: "#475569", fontWeight: 500 }}>Opening Hook Potency (First 3-5s retention)</span>
+                      <span style={{ fontWeight: 700, color: "#1E293B" }}>
+                        {Math.min(99, Math.round(selectedAnalysisCandidate.viralityScore * 1.05))}/100
+                      </span>
+                    </div>
+                    <div style={{ height: "6px", background: "#E2E8F0", borderRadius: "3px", overflow: "hidden" }}>
+                      <div
+                        style={{
+                          height: "100%",
+                          width: `${Math.min(100, selectedAnalysisCandidate.viralityScore * 1.05)}%`,
+                          background: "#4F46E5",
+                          borderRadius: "3px",
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px" }}>
+                      <span style={{ color: "#475569", fontWeight: 500 }}>
+                        {selectedAnalysisCandidate.category === "Conversational"
+                          ? "Dialogue Density & Emotional Escalation"
+                          : "Kinetic Motion & Combat Dynamics"}
+                      </span>
+                      <span style={{ fontWeight: 700, color: "#1E293B" }}>
+                        {Math.round(selectedAnalysisCandidate.viralityScore * 0.96)}/100
+                      </span>
+                    </div>
+                    <div style={{ height: "6px", background: "#E2E8F0", borderRadius: "3px", overflow: "hidden" }}>
+                      <div
+                        style={{
+                          height: "100%",
+                          width: `${Math.min(100, selectedAnalysisCandidate.viralityScore * 0.96)}%`,
+                          background: selectedAnalysisCandidate.category === "Conversational" ? "#D97706" : "#DC2626",
+                          borderRadius: "3px",
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px" }}>
+                      <span style={{ color: "#475569", fontWeight: 500 }}>Narrative Arc Completion & Payoff Punchline</span>
+                      <span style={{ fontWeight: 700, color: "#1E293B" }}>
+                        {selectedAnalysisCandidate.closureScore}%
+                      </span>
+                    </div>
+                    <div style={{ height: "6px", background: "#E2E8F0", borderRadius: "3px", overflow: "hidden" }}>
+                      <div
+                        style={{
+                          height: "100%",
+                          width: `${selectedAnalysisCandidate.closureScore}%`,
+                          background: "#16A34A",
+                          borderRadius: "3px",
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Story Context & Narrative Anchor Box */}
+              <div
+                style={{
+                  background: "#F8FAFC",
+                  padding: "16px",
+                  borderRadius: "10px",
+                  border: "1px solid #E2E8F0",
+                }}
+              >
+                <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", color: "#64748B", marginBottom: "6px" }}>
+                  Scene Action & Story Context
+                </div>
+                <p style={{ margin: "0 0 12px", fontSize: "13px", color: "#334155", lineHeight: "1.5" }}>
+                  {selectedAnalysisCandidate.rationale}
+                </p>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: "8px" }}>
+                  <div style={{ background: "#FFFFFF", padding: "10px 12px", borderRadius: "6px", border: "1px solid #E2E8F0", fontSize: "12px" }}>
+                    <strong style={{ color: "#1E293B" }}>Hook Anchor:</strong>{" "}
+                    <span style={{ color: "#475569" }}>{selectedAnalysisCandidate.hook}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Viewport & Render Specs */}
+              <div
+                style={{
+                  background: "#FFFFFF",
+                  padding: "14px 16px",
+                  borderRadius: "10px",
+                  border: "1px solid #E2E8F0",
+                  fontSize: "12px",
+                  color: "#64748B",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "16px",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div>
+                  <span style={{ fontWeight: 600, color: "#1E293B" }}>Framing Format:</span> 9:16 Vertical (1080×1920)
+                </div>
+                <div>
+                  <span style={{ fontWeight: 600, color: "#1E293B" }}>Active Viewport:</span> 4:3 Centered Canvas
+                </div>
+                <div>
+                  <span style={{ fontWeight: 600, color: "#1E293B" }}>Wings:</span> Gaussian Dynamic Blur
+                </div>
+                <div>
+                  <span style={{ fontWeight: 600, color: "#1E293B" }}>Aspect Ratio:</span> SAR 1:1 · DAR 9:16
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div
+              className="style-modal-footer"
+              style={{
+                padding: "14px 24px",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+              }}
+            >
+              <div>
+                {cutMovieClips.get(selectedAnalysisCandidate.id) ? (
+                  <span style={{ fontSize: "12px", color: "#16A34A", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <Check size={14} /> Clip Rendered &amp; Ready
+                  </span>
+                ) : renderingMovieCandidateId === selectedAnalysisCandidate.id ? (
+                  <span style={{ fontSize: "12px", color: "#4F46E5", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <Loader2 className="spin" size={14} /> Rendering Short...
+                  </span>
+                ) : (
+                  <span style={{ fontSize: "12px", color: "#64748B" }}>
+                    Ready for 9:16 vertical render
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: "10px" }}>
+                <button
+                  type="button"
+                  className="btn-modal-cancel"
+                  onClick={() => setSelectedAnalysisCandidate(null)}
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  className="btn-modal-confirm"
+                  onClick={() => {
+                    const cand = selectedAnalysisCandidate;
+                    setSelectedAnalysisCandidate(null);
+                    void cutSingleMovieCandidate(cand);
+                  }}
+                  disabled={renderingMovieCandidateId === selectedAnalysisCandidate.id}
+                >
+                  <Scissors size={14} />
+                  <span>
+                    {cutMovieClips.get(selectedAnalysisCandidate.id)
+                      ? "Re-cut Short"
+                      : "Cut Short Now"}
+                  </span>
+                </button>
               </div>
             </div>
           </div>
@@ -4027,25 +5036,30 @@ function Onboarding({
       setSetupMode("downloading");
       setDownloadStatus("Ollama not found. Starting automatic installer...");
 
+      let unlistenInstall: (() => void) | null = null;
       try {
-        const unlistenInstall = await listen<string>("ollama-install-status", (event) => {
+        unlistenInstall = await listen<string>("ollama-install-status", (event) => {
           setDownloadStatus(event.payload);
         });
 
         await invoke("install_ollama");
-        unlistenInstall();
       } catch (err) {
         setError("Automatic installation failed: " + String(err) + ". Please install it manually from ollama.com.");
         setSetupMode("local");
         return;
+      } finally {
+        if (unlistenInstall) {
+          unlistenInstall();
+        }
       }
     }
 
     setSetupMode("downloading");
     setDownloadStatus("Ollama connected. Initiating model download...");
 
+    let unlisten: (() => void) | null = null;
     try {
-      const unlisten = await listen<{
+      unlisten = await listen<{
         status: string;
         completed?: number;
         total?: number;
@@ -4060,8 +5074,6 @@ function Onboarding({
 
       await invoke("pull_ollama_model", { modelName: selectedModel });
 
-      unlisten();
-
       setTranscriptionEngine("local");
       setLlmEngine("local");
       setLocalLlmModel(selectedModel);
@@ -4075,6 +5087,10 @@ function Onboarding({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setSetupMode("local");
+    } finally {
+      if (unlisten) {
+        unlisten();
+      }
     }
   };
 

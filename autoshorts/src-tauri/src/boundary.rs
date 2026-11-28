@@ -46,10 +46,10 @@ pub const END_TRIM_WINDOW_SEC: f64 = 6.0;
 pub const END_EXTEND_WINDOW_SEC: f64 = 6.0;
 
 /// Duration guidelines mirror the generation-time snap guidelines
-/// (min_guideline=12.0, max_guideline=75.0). The optimizer never violates
+/// (min_guideline=12.0, max_guideline=120.0). The optimizer never violates
 /// them for candidates that already satisfy them.
 pub const MIN_DURATION_SEC: f64 = 12.0;
-pub const MAX_DURATION_SEC: f64 = 75.0;
+pub const MAX_DURATION_SEC: f64 = 120.0;
 /// Absolute floor: never shrink a clip below this (pacing needs ≥ 4s;
 /// 5s keeps a real Short). Only reachable when the ORIGINAL was already
 /// below the 12s guideline.
@@ -776,7 +776,14 @@ fn starts_with_setup_opener(lower_prefix: &str) -> bool {
         "anyway",
         "anyways",
     ];
-    SETUP_OPENERS.iter().any(|o| lower_prefix.starts_with(o))
+    SETUP_OPENERS.iter().any(|o| {
+        if let Some(rest) = lower_prefix.strip_prefix(o) {
+            rest.is_empty()
+                || rest.starts_with(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        } else {
+            false
+        }
+    })
 }
 
 /// The first sentence (up to ~12 words) starting at word index `idx`.
@@ -1809,5 +1816,21 @@ mod tests {
             out.start_changed,
             "proportional floor should allow this skip"
         );
+    }
+
+    #[test]
+    fn test_starts_with_setup_opener_word_boundaries() {
+        assert!(starts_with_setup_opener("so basically what happened"));
+        assert!(starts_with_setup_opener("so, what happened"));
+        assert!(starts_with_setup_opener("ok guys"));
+        assert!(starts_with_setup_opener("well anyway"));
+
+        // Non-openers that share a prefix with openers should not match
+        assert!(!starts_with_setup_opener("sorry about that"));
+        assert!(!starts_with_setup_opener("solution is here"));
+        assert!(!starts_with_setup_opener("software engineering"));
+        assert!(!starts_with_setup_opener("welcome to the channel"));
+        assert!(!starts_with_setup_opener("oklahoma"));
+        assert!(!starts_with_setup_opener("righteous"));
     }
 }

@@ -24,6 +24,7 @@ pub mod vlm_scoring;
 mod pause_intel;
 mod t7_prosody;
 pub mod youtube;
+pub mod movie_bridge;
 
 pub use pause_intel::{score_gaps, PauseIntelGap};
 pub use t7_prosody::{predict_t7_boundaries, T7Boundary};
@@ -707,6 +708,20 @@ fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<Project>, Stri
 }
 
 #[tauri::command]
+async fn save_movie_project(
+    state: tauri::State<'_, AppState>,
+    movie_path: String,
+    candidates_json: String,
+) -> Result<Project, String> {
+    let probe = media::probe_media(&movie_path).ok();
+    let duration = probe.as_ref().and_then(|p| p.duration_sec);
+    state
+        .db
+        .save_movie_project(&movie_path, &candidates_json, duration)
+        .map_err(to_command_error)
+}
+
+#[tauri::command]
 fn get_project_detail(
     state: tauri::State<'_, AppState>,
     project_id: String,
@@ -1141,7 +1156,7 @@ pub async fn generate_candidates_impl(
                 std::env::var("NVIDIA_MODEL")
                     .ok()
                     .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("stepfun"))
-                    .unwrap_or_else(|| "google/gemma-4-31b-it".to_string()),
+                    .unwrap_or_else(|| "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()),
             )
         } else if prov == "deepseek"
             && (model_name.is_none()
@@ -1160,7 +1175,7 @@ pub async fn generate_candidates_impl(
                 std::env::var("GEMINI_MODEL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "gemini-3.1-flash-lite".to_string()),
+                    .unwrap_or_else(|| "gemini-3.5-flash".to_string()),
             )
         } else {
             model_name
@@ -3634,7 +3649,10 @@ pub fn run() {
             download_youtube_video,
             get_scene_intelligence_status,
             trigger_scene_intelligence,
-            ensure_yolo_model
+            ensure_yolo_model,
+            movie_bridge::analyze_movie_pipeline,
+            movie_bridge::cut_movie_candidate,
+            save_movie_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running AutoShorts");

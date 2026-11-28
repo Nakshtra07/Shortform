@@ -25,6 +25,7 @@ documented fallback to existing thresholds.
 
 import os
 import sys
+sys.dont_write_bytecode = True
 import json
 import math
 import hashlib

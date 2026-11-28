@@ -31,6 +31,7 @@ keyframes plus transcript context. It is NOT full temporal video understanding.
 """
 
 import sys
+sys.dont_write_bytecode = True
 import os
 import json
 import argparse

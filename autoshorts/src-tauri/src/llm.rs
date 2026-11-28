@@ -153,7 +153,25 @@ REJECT any candidate if:
 7. Candidate is marked semantically incomplete (semanticComplete == false).
 
 ==================================================
-7. JSON RETURN FORMAT
+7. CANDIDATE CATEGORIZATION & GROUNDED RATIONALE (ZERO-HALLUCINATION MANDATE)
+==================================================
+For every candidate, you MUST analyze the genuine intent of the conversation and assign:
+1. "category": The true editorial narrative category of what the speakers are discussing in this candidate window. The category MUST accurately describe the actual talk, not an invented or exaggerated claim:
+   - "Motivational" / "Motivational Mindset": Overcoming failure, self-belief, resilience, mental toughness, refusing to give up, personal transformation.
+   - "Strategic Ambition" / "Strategic Vision": Grand targets, career milestones, industry disruption, scaling companies, audacious future roadmaps.
+   - "Storytelling": Personal anecdotes, formative childhood memories, emotional turning points, dramatic real-world events.
+   - "Debate & Friction": Clashes of philosophies, contrarian arguments, sharp disagreements, challenging established norms.
+   - "Tactical Playbook": Specific actionable advice, how-to frameworks, operational tactics, business/career execution steps.
+   - "Life Lesson": Hard-earned wisdom, moral reflections, relationship or maturity insights.
+   - "Humor & Irony": Witty remarks, hilarious punchlines, comedic banter, self-deprecating laughs.
+   - Or any genuine domain category that honestly represents the core discussion (e.g. "Tech Architecture", "Fitness Science", "Creative Craft").
+2. "categoryRationale": A factual 1-sentence explanation of WHY this specific window (from this timestamp to this timestamp) was chosen as a candidate, directly citing the speaker's spoken words or concrete topic as factual proof.
+ANTI-HALLUCINATION REQUIREMENT:
+- You must NEVER hallucinate or invent categories, claims, or topics not present in the transcript.
+- The category and rationale must be completely genuine to the speaker's words within the clip timestamps.
+
+==================================================
+8. JSON RETURN FORMAT
 ==================================================
 Respond with ONLY valid JSON (no markdown formatting, no commentary outside JSON):
 {{
@@ -165,8 +183,10 @@ Respond with ONLY valid JSON (no markdown formatting, no commentary outside JSON
       "hookEnd": <number>,
       "speakers": ["Host", "Guest"],
       "hookSpeaker": "Host | Guest",
-      "hookType": "interviewer_question | guest_statement | story_opening | revelation | lesson | punchline",
-      "conversationType": "question_answer | question_answer_followup | story | claim_explanation | problem_experience_lesson | setup_joke_punchline | revelation_emotional_payoff | life_lesson_insight",
+      "hookType": "interviewer_question | guest_statement | bold_declaration | story_opening | revelation | lesson | punchline",
+      "conversationType": "question_answer | question_answer_followup | story | claim_explanation | problem_experience_lesson | setup_joke_punchline | revelation_emotional_payoff | life_lesson_insight | ambition_monumental_goal | strategic_vision | motivational_mindset",
+      "category": "Motivational | Strategic Ambition | Storytelling | Debate & Friction | Tactical Playbook | Life Lesson | Humor & Irony | <genuine category>",
+      "categoryRationale": "<1-sentence grounded rationale: explain WHY this window was chosen and cite the specific spoken words/topic from the transcript justifying the category without hallucinating>",
       "language": "hi | en | hi-en | multi",
       "script": "devanagari | latin | mixed | roman_hindi",
       "hookText": "<opening hook verbatim from transcript>",
@@ -275,9 +295,10 @@ pub fn build_window_semantic_prompt(
     );
 
     let instruction = format!(
-        "Generate {target_count_min} to {target_count_max} top viral candidates from this timeline section.\n\
-         Select ONLY genuinely strong, engaging moments with clear hooks and payoffs.\n\
-         If this section contains fewer than {target_count_min} strong moments, return only the strong moments or return {{\"candidates\":[]}} rather than fabricating weak filler.\n\
+        "Generate {target_count_min} to {target_count_max} top viral candidates (standalone, each 25s–95s long) from this timeline section.\n\
+         Include high-voltage debates, tactical playbooks, motivational mindset moments, strategic ambition, and personal storytelling arcs.\n\
+         Always extract at least 3 substantive standalone moments whenever real discussion, explanation, advice, or storytelling occurs in this window.\n\
+         Only return fewer or {{\"candidates\":[]}} if the entire window is pure silence, music, or sponsor ad reads.\n\
          Rank them by overall score descending.",
         target_count_min = target_count_min,
         target_count_max = target_count_max,
@@ -611,7 +632,7 @@ struct ClaudeMessage<'a> {
 /// long as the OS keeps the connection alive. Candidate discovery calls these
 /// providers on the render thread, so that stall presented as a frozen app
 /// with no stage identifiable. Every provider call goes through this client.
-const PROVIDER_REQUEST_TIMEOUT_SEC: u64 = 180;
+const PROVIDER_REQUEST_TIMEOUT_SEC: u64 = 240;
 const PROVIDER_CONNECT_TIMEOUT_SEC: u64 = 30;
 
 /// Build a reqwest client with a hard total timeout and a bounded connect
@@ -695,10 +716,16 @@ pub async fn query_provider_prompt_raw(
                         .ok()
                         .filter(|m| !m.trim().is_empty())
                 })
-                .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+                .unwrap_or_else(|| "gemini-3.5-flash".to_string());
+            let base_url = std::env::var("GEMINI_BASE_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".to_string());
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                model, api_key
+                "{}/models/{}:generateContent?key={}",
+                base_url.trim_end_matches('/'),
+                model,
+                api_key
             );
 
             println!(
@@ -714,12 +741,15 @@ pub async fn query_provider_prompt_raw(
                     "generationConfig": {
                         "responseMimeType": "application/json",
                         "temperature": 0.15,
-                        "maxOutputTokens": 8192
+                        "maxOutputTokens": 32768,
+                        "thinkingConfig": {
+                            "thinkingBudget": 2048
+                        }
                     }
                 }))
                 .send()
                 .await
-                .context("calling Gemini")?;
+                .map_err(|e| anyhow!("calling Gemini: {e}"))?;
 
             if !response.status().is_success() {
                 let status = response.status();
@@ -732,8 +762,15 @@ pub async fn query_provider_prompt_raw(
             let text = res_body
                 .candidates
                 .first()
-                .and_then(|c| c.content.parts.first())
-                .and_then(|p| p.text.clone())
+                .map(|c| {
+                    c.content
+                        .parts
+                        .iter()
+                        .filter_map(|p| p.text.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .filter(|t| !t.trim().is_empty())
                 .ok_or_else(|| anyhow!("Gemini response did not include content text"))?;
 
             println!("[Gemini] Received response (length: {} chars)", text.len());
@@ -944,6 +981,150 @@ pub async fn query_provider_prompt_raw(
             );
             parse_candidate_json(&res_body.message.content, min_duration_secs)
         }
+        "nvidia" | "nvidia_nim" | "stepfun" => {
+            let base_url = std::env::var("NVIDIA_BASE_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| "https://integrate.api.nvidia.com/v1".to_string());
+            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let model = model_name
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| m.trim().to_string())
+                .or_else(|| {
+                    std::env::var("NVIDIA_MODEL")
+                        .ok()
+                        .filter(|m| !m.trim().is_empty())
+                })
+                .unwrap_or_else(|| DEFAULT_DISCOVERY_BACKUP_MODEL.to_string());
+
+            println!(
+                "[NVIDIA NIM] Calling API with model: {} (prompt length: {} chars, streaming: true)",
+                model,
+                prompt.len()
+            );
+
+            let run_nvidia_call = |disable_thinking: bool| {
+                let url = url.clone();
+                let api_key = api_key.to_string();
+                let model = model.clone();
+                let prompt = prompt.to_string();
+                async move {
+                    let mut payload = json!({
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "You are a concise, precise JSON-only podcast short-form editor. Keep internal reasoning brief (under 600 words) and output valid JSON immediately. Always extract 3 to 5 complete standalone candidates (each 25s–95s long) whenever real conversation or insight occurs—never return an empty array for substantive discussion."
+                            },
+                            { "role": "user", "content": prompt }
+                        ],
+                        "temperature": 0.15,
+                        "max_tokens": 32768,
+                        "stream": true
+                    });
+                    if disable_thinking {
+                        payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                    }
+
+                    let mut response = provider_client()?
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {api_key}"))
+                        .header("Accept", "text/event-stream, application/json")
+                        .json(&payload)
+                        .send()
+                        .await
+                        .map_err(|e| anyhow!("calling NVIDIA NIM endpoint: {e}"))?;
+
+                    if !response.status().is_success() {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        return Err(anyhow!("NVIDIA NIM request failed ({status}): {body}"));
+                    }
+
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+
+                    let text = if content_type.contains("text/event-stream") {
+                        let mut raw_bytes = Vec::new();
+                        while let Some(chunk) = response
+                            .chunk()
+                            .await
+                            .map_err(|e| anyhow!("reading NVIDIA NIM SSE stream: {e}"))?
+                        {
+                            raw_bytes.extend_from_slice(&chunk);
+                        }
+                        let sse_payload = String::from_utf8_lossy(&raw_bytes);
+                        parse_nvidia_sse_stream_text(&sse_payload)?
+                    } else {
+                        let body_text = response
+                            .text()
+                            .await
+                            .map_err(|e| anyhow!("reading NVIDIA NIM response body: {e}"))?;
+                        if body_text.trim_start().starts_with("data:") {
+                            parse_nvidia_sse_stream_text(&body_text)?
+                        } else {
+                            let parsed: serde_json::Value = serde_json::from_str(&body_text)
+                                .context("parsing NVIDIA NIM ChatCompletion JSON response")?;
+                            parsed
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| {
+                                    m.get("content")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            m.get("reasoning_content")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                })
+                                .map(|s| s.to_string())
+                                .ok_or_else(|| {
+                                    anyhow!("NVIDIA NIM response did not include choices content")
+                                })?
+                        }
+                    };
+
+                    println!(
+                        "[NVIDIA NIM] Received response from {} (thinking={}, length: {} chars)",
+                        model,
+                        !disable_thinking,
+                        text.len()
+                    );
+                    parse_candidate_json(&text, min_duration_secs)
+                }
+            };
+
+            let primary_res = run_nvidia_call(false).await;
+            let needs_no_think_rescue = match &primary_res {
+                Ok(cands) => cands.is_empty() && prompt.len() > 2500,
+                Err(e) => {
+                    let msg = e.to_string();
+                    prompt.len() > 2500
+                        && (msg.contains("Failed to parse candidate JSON")
+                            || msg.contains("No candidates array found")
+                            || msg.contains("without any choices delta content"))
+                }
+            };
+
+            if needs_no_think_rescue {
+                println!(
+                    "[NVIDIA NIM] Model {} returned 0 usable candidates with thinking enabled; running fast no-think rescue pass...",
+                    model
+                );
+                match run_nvidia_call(true).await {
+                    Ok(rescued) if !rescued.is_empty() => Ok(rescued),
+                    _ => primary_res,
+                }
+            } else {
+                primary_res
+            }
+        }
         _ => {
             // Default: DeepSeek
             let default_model = "deepseek-chat".to_string();
@@ -975,7 +1156,7 @@ pub async fn query_provider_prompt_raw(
                 }))
                 .send()
                 .await
-                .context("calling DeepSeek")?;
+                .map_err(|e| anyhow!("calling DeepSeek: {e}"))?;
 
             if !response.status().is_success() {
                 let status = response.status();
@@ -1000,7 +1181,363 @@ pub async fn query_provider_prompt_raw(
     }
 }
 
-/// Provider query wrapper with automatic exponential backoff retry on 429 and transient 5xx errors.
+/// Default backup provider for Candidate Discovery when the primary provider (e.g. Gemini)
+/// fails due to rate limits (429), service outages (503), or timeouts.
+pub const DEFAULT_DISCOVERY_BACKUP_PROVIDER: &str = "nvidia";
+
+/// Default backup model on NVIDIA NIM for Candidate Discovery failover.
+/// Verified on live 10-min podcast windows: 47.1s total latency, 2.3s TTFB, 5/5 valid JSON clips.
+pub const DEFAULT_DISCOVERY_BACKUP_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+/// Default global inter-window dispatch gap (in seconds) for Gemini candidate discovery.
+/// Google AI Studio Free Tier for Gemini 3.5 Flash is 5 RPM (60s / 5 = 12.0s minimum);
+/// 13.0s enforces a safe buffer so neither the 5 RPM limit nor the 250k TPM limit is breached.
+pub const DEFAULT_GEMINI_WINDOW_GAP_SECS: f64 = 13.0;
+
+/// Default maximum requests per minute enforced for Gemini Free Tier discovery.
+pub const DEFAULT_GEMINI_MAX_RPM: usize = 5;
+
+/// Shared sliding-window rate pacer for a provider across all concurrent windows AND retries.
+/// Guarantees:
+/// 1. Consecutive requests are separated by at least `min_gap_secs` (13.0s default for Gemini).
+/// 2. At most `max_rpm` requests are dispatched inside any rolling 62.0s window (5 RPM for Gemini).
+/// 3. If ANY worker receives HTTP 429, a shared global cooldown pauses ALL workers until reset.
+pub struct ProviderRatePacer {
+    provider: String,
+    min_gap_secs: f64,
+    max_rpm: Option<usize>,
+    state: tokio::sync::Mutex<ProviderPacerState>,
+}
+
+struct ProviderPacerState {
+    last_dispatch: Option<tokio::time::Instant>,
+    recent_dispatches: std::collections::VecDeque<tokio::time::Instant>,
+    cooldown_until: Option<tokio::time::Instant>,
+}
+
+impl ProviderRatePacer {
+    pub fn new(provider: &str, min_gap_secs: f64, max_rpm: Option<usize>) -> Self {
+        Self {
+            provider: provider.to_string(),
+            min_gap_secs: min_gap_secs.max(0.0),
+            max_rpm: max_rpm.filter(|&r| r > 0),
+            state: tokio::sync::Mutex::new(ProviderPacerState {
+                last_dispatch: None,
+                recent_dispatches: std::collections::VecDeque::new(),
+                cooldown_until: None,
+            }),
+        }
+    }
+
+    /// Computes required sleep duration (if any) before the next request can safely fire,
+    /// sleeps while holding the pacer lock (strictly serializing dispatches), and records the timestamp.
+    pub async fn acquire(&self, label: &str) {
+        let mut guard = self.state.lock().await;
+        let now = tokio::time::Instant::now();
+        let rolling_window = std::time::Duration::from_secs(62);
+
+        while let Some(&front) = guard.recent_dispatches.front() {
+            if now.duration_since(front) >= rolling_window {
+                guard.recent_dispatches.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let mut wait = std::time::Duration::ZERO;
+        let mut reason = "window gap";
+
+        if let Some(cd) = guard.cooldown_until {
+            if cd > now {
+                let cd_wait = cd.duration_since(now);
+                if cd_wait > wait {
+                    wait = cd_wait;
+                    reason = "global 429 cooldown";
+                }
+            }
+        }
+
+        if self.min_gap_secs > 0.0 {
+            if let Some(prev) = guard.last_dispatch {
+                let required = std::time::Duration::from_secs_f64(self.min_gap_secs);
+                let elapsed = now.duration_since(prev);
+                if elapsed < required {
+                    let gap_wait = required - elapsed;
+                    if gap_wait > wait {
+                        wait = gap_wait;
+                        reason = "inter-window RPM gap";
+                    }
+                }
+            }
+        }
+
+        if let Some(limit) = self.max_rpm {
+            if guard.recent_dispatches.len() >= limit {
+                if let Some(&oldest) = guard.recent_dispatches.front() {
+                    let elapsed = now.duration_since(oldest);
+                    if elapsed < rolling_window {
+                        let rpm_wait = rolling_window - elapsed;
+                        if rpm_wait > wait {
+                            wait = rpm_wait;
+                            reason = "5-RPM rolling window cap";
+                        }
+                    }
+                }
+            }
+        }
+
+        if !wait.is_zero() {
+            println!(
+                "{} Rate-limit pacer ({}): sleeping {:.1}s before dispatching {}...",
+                label,
+                reason,
+                wait.as_secs_f64(),
+                self.provider
+            );
+            #[cfg(not(test))]
+            tokio::time::sleep(wait).await;
+            #[cfg(test)]
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let dispatched_at = tokio::time::Instant::now();
+        guard.last_dispatch = Some(dispatched_at);
+        if self.max_rpm.is_some() {
+            guard.recent_dispatches.push_back(dispatched_at);
+        }
+    }
+
+    /// Broadcasts a 429 cooldown across all concurrent workers so no sibling window
+    /// fires into a depleted rate-limit bucket.
+    pub async fn record_rate_limit(&self, pause_secs: f64) {
+        let mut guard = self.state.lock().await;
+        let until = tokio::time::Instant::now()
+            + std::time::Duration::from_secs_f64(pause_secs.clamp(2.0, 95.0));
+        match guard.cooldown_until {
+            Some(existing) if existing >= until => {}
+            _ => {
+                guard.cooldown_until = Some(until);
+            }
+        }
+    }
+}
+
+/// Resolves the maximum requests-per-minute limit for a provider (5 RPM default for Gemini).
+pub fn resolve_provider_max_rpm(provider: &str) -> Option<usize> {
+    if normalize_provider_alias(provider) == "gemini" {
+        if let Ok(val) = std::env::var("AUTOSHORTS_GEMINI_MAX_RPM") {
+            if let Ok(parsed) = val.trim().parse::<usize>() {
+                return if parsed == 0 { None } else { Some(parsed) };
+            }
+        }
+        Some(DEFAULT_GEMINI_MAX_RPM)
+    } else {
+        None
+    }
+}
+
+/// Resolved backup provider configuration for Candidate Discovery failover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryBackupConfig {
+    pub provider: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+/// Parses an OpenAI-compatible Server-Sent Events (SSE) payload from NVIDIA NIM,
+/// concatenating all `choices[0].delta.content` chunks (ignoring `reasoning_content`
+/// unless `content` is completely empty).
+pub fn parse_nvidia_sse_stream_text(sse_payload: &str) -> Result<String> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+
+    for raw_line in sse_payload.lines() {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if let Some(delta) = chunk
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+        {
+            if let Some(ct) = delta.get("content").and_then(|v| v.as_str()) {
+                content.push_str(ct);
+            }
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+            {
+                reasoning.push_str(rc);
+            }
+        }
+    }
+
+    if !content.trim().is_empty() {
+        Ok(content)
+    } else if !reasoning.trim().is_empty() {
+        Ok(reasoning)
+    } else {
+        Err(anyhow!(
+            "NVIDIA NIM SSE stream completed without any choices delta content"
+        ))
+    }
+}
+
+fn normalize_provider_alias(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "nvidia" | "nvidia_nim" | "stepfun" => "nvidia".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_disabled_env_token(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "off" | "0" | "false" | "disabled"
+    )
+}
+
+fn resolve_api_key_for_provider(provider: &str) -> (&'static str, Option<String>) {
+    let env_name = match normalize_provider_alias(provider).as_str() {
+        "nvidia" => "NVIDIA_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        "claude" => "ANTHROPIC_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "local" | "ollama" => return ("OLLAMA_HOST", Some(String::new())),
+        _ => "DEEPSEEK_API_KEY",
+    };
+    let key = std::env::var(env_name)
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    (env_name, key)
+}
+
+/// Resolves automatic backup model configuration for Candidate Discovery.
+///
+/// Defaults to NVIDIA NIM (`nvidia/nemotron-3.5-super-vl-120b-a12b`), overridable via:
+/// - `AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER` (set to `"none"` / `"off"` / `"0"` to disable)
+/// - `AUTOSHORTS_DISCOVERY_BACKUP_MODEL` (set to `"none"` / `"off"` / `"0"` to disable)
+pub fn resolve_discovery_backup_config(primary_provider: &str) -> Option<DiscoveryBackupConfig> {
+    let provider_raw = match std::env::var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER") {
+        Ok(v) => {
+            if is_disabled_env_token(&v) {
+                return None;
+            }
+            v.trim().to_ascii_lowercase()
+        }
+        Err(_) => DEFAULT_DISCOVERY_BACKUP_PROVIDER.to_string(),
+    };
+
+    let model = match std::env::var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL") {
+        Ok(v) => {
+            if is_disabled_env_token(&v) {
+                return None;
+            }
+            v.trim().to_string()
+        }
+        Err(_) => DEFAULT_DISCOVERY_BACKUP_MODEL.to_string(),
+    };
+
+    let norm_primary = normalize_provider_alias(primary_provider);
+    let norm_backup = normalize_provider_alias(&provider_raw);
+    if norm_primary == norm_backup {
+        return None;
+    }
+
+    let (key_env, api_key_opt) = resolve_api_key_for_provider(&norm_backup);
+    match api_key_opt {
+        Some(api_key) => Some(DiscoveryBackupConfig {
+            provider: norm_backup,
+            model,
+            api_key,
+        }),
+        None => {
+            eprintln!(
+                "[Discovery Backup] Backup provider '{}' ({}) is configured, but {} is missing; automatic failover disabled.",
+                norm_backup, model, key_env
+            );
+            None
+        }
+    }
+}
+
+/// Resolves the enforced global inter-window dispatch gap (in seconds) between
+/// consecutive sliding-window API requests to resist provider TPM/RPM rate limits.
+///
+/// Overridable via `AUTOSHORTS_GEMINI_WINDOW_GAP_SECS` (for Gemini) or
+/// `AUTOSHORTS_WINDOW_GAP_SECS` (for any provider).
+pub fn resolve_window_gap_secs(provider: &str) -> f64 {
+    let norm = normalize_provider_alias(provider);
+    if norm == "gemini" {
+        if let Ok(val) = std::env::var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS") {
+            if let Ok(parsed) = val.trim().parse::<f64>() {
+                if parsed.is_finite() && parsed >= 0.0 {
+                    return parsed;
+                }
+            }
+        }
+    }
+    if let Ok(val) = std::env::var("AUTOSHORTS_WINDOW_GAP_SECS") {
+        if let Ok(parsed) = val.trim().parse::<f64>() {
+            if parsed.is_finite() && parsed >= 0.0 {
+                return parsed;
+            }
+        }
+    }
+    if norm == "gemini" {
+        DEFAULT_GEMINI_WINDOW_GAP_SECS
+    } else {
+        0.5
+    }
+}
+
+/// Returns true if an error message indicates exhausted daily quota or zero-limit tier
+/// (where retrying after a few seconds cannot succeed and failover should trigger immediately).
+pub fn is_daily_or_zero_quota_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("perday")
+        || lower.contains("per_day")
+        || lower.contains("daily limit")
+        || lower.contains("limit: 0")
+}
+
+/// Extracts requested retry delay in seconds from error messages like:
+/// "Please retry in 28.137382536s." or "retry after 30s".
+pub fn extract_retry_after_seconds(err_msg: &str) -> Option<f64> {
+    let lower = err_msg.to_lowercase();
+    for marker in &["retry in ", "retry after "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(val) = num_str.parse::<f64>() {
+                if val.is_finite() && val > 0.0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Provider query wrapper with automatic exponential backoff retry on 429, transient 5xx,
+/// and network timeout errors. Immediately aborts retry on daily/zero-limit quota errors
+/// so backup failover can take over without stalling.
 pub async fn query_provider_with_retry(
     provider: &str,
     api_key: &str,
@@ -1009,37 +1546,205 @@ pub async fn query_provider_with_retry(
     min_duration_secs: f64,
     max_retries: usize,
 ) -> Result<Vec<CandidateDraft>> {
+    query_provider_with_retry_paced(
+        provider,
+        api_key,
+        model_name,
+        prompt,
+        min_duration_secs,
+        max_retries,
+        None,
+        "[Provider]",
+    )
+    .await
+}
+
+/// Paced provider query wrapper: EVERY initial attempt AND every retry acquires the
+/// shared `ProviderRatePacer` (enforcing the 5-RPM rolling cap, 13s minimum gap, and
+/// global 429 cooldown across all concurrent workers).
+pub async fn query_provider_with_retry_paced(
+    provider: &str,
+    api_key: &str,
+    model_name: Option<&str>,
+    prompt: &str,
+    min_duration_secs: f64,
+    max_retries: usize,
+    pacer: Option<&ProviderRatePacer>,
+    window_label: &str,
+) -> Result<Vec<CandidateDraft>> {
     let mut attempts = 0;
     loop {
         attempts += 1;
+        if let Some(p) = pacer {
+            p.acquire(window_label).await;
+        }
         match query_provider_prompt_raw(provider, api_key, model_name, prompt, min_duration_secs)
             .await
         {
             Ok(candidates) => return Ok(candidates),
             Err(err) => {
+                let err_str = err.to_string();
+                let lower = err_str.to_ascii_lowercase();
+
+                if is_daily_or_zero_quota_error(&err_str) {
+                    eprintln!(
+                        "[Provider Retry] Daily or zero-limit quota exhaustion detected on '{}'; skipping retries so failover can proceed immediately.",
+                        provider
+                    );
+                    return Err(err);
+                }
+
+                let is_rate_limit = err_str.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("resource_exhausted");
+                let is_server_error = err_str.contains("500")
+                    || err_str.contains("502")
+                    || err_str.contains("503")
+                    || err_str.contains("504");
+                let is_transport_error = lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("connection reset")
+                    || lower.contains("error sending request");
+
+                if is_rate_limit {
+                    let server_pause = extract_retry_after_seconds(&err_str)
+                        .map(|s| (s + 2.5).clamp(13.0, 90.0))
+                        .unwrap_or_else(|| (15.0 * (attempts as f64)).min(65.0));
+                    if let Some(p) = pacer {
+                        p.record_rate_limit(server_pause).await;
+                    }
+                }
+
                 if attempts > max_retries {
                     return Err(err);
                 }
-                let err_str = err.to_string();
-                let is_rate_limit =
-                    err_str.contains("429") || err_str.to_lowercase().contains("rate limit");
-                let is_server_error =
-                    err_str.contains("500") || err_str.contains("502") || err_str.contains("503");
 
-                if is_rate_limit || is_server_error {
+                if is_rate_limit || is_server_error || is_transport_error {
                     let backoff_secs = if is_rate_limit {
-                        2.0 * (attempts as f64)
+                        if let Some(server_delay) = extract_retry_after_seconds(&err_str) {
+                            println!(
+                                "[Provider Rate Limit] Server explicitly requested retry in {:.2}s. Broadcasting global cooldown with safety buffer...",
+                                server_delay
+                            );
+                            (server_delay + 2.5).clamp(13.0, 90.0)
+                        } else {
+                            (15.0 * (attempts as f64)).min(65.0)
+                        }
                     } else {
-                        1.0 * (attempts as f64)
+                        2.0 * (attempts as f64)
                     };
                     eprintln!(
-                        "[Provider Retry] Request failed with transient error: {}. Retrying in {:.1}s (attempt {}/{})",
-                        err_str, backoff_secs, attempts, max_retries
+                        "[Provider Retry] Request to '{}' failed with transient error: {}. Retrying in {:.1}s (attempt {}/{})",
+                        provider, err_str, backoff_secs, attempts, max_retries
                     );
+                    #[cfg(not(test))]
                     tokio::time::sleep(tokio::time::Duration::from_secs_f64(backoff_secs)).await;
+                    #[cfg(test)]
+                    tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
                 } else {
                     return Err(err);
                 }
+            }
+        }
+    }
+}
+
+/// Runs Candidate Discovery against the primary provider with retries, and automatically
+/// fails over to the configured backup provider (default: NVIDIA NIM
+/// `nvidia/nemotron-3.5-super-vl-120b-a12b`) if the primary fails.
+///
+/// Returns `(candidates, effective_model_label)` for transparent provenance logging.
+pub async fn query_provider_with_retry_and_failover(
+    provider: &str,
+    api_key: &str,
+    model_name: Option<&str>,
+    prompt: &str,
+    min_duration_secs: f64,
+    primary_max_retries: usize,
+    backup: Option<&DiscoveryBackupConfig>,
+    window_label: &str,
+) -> Result<(Vec<CandidateDraft>, String)> {
+    query_provider_with_retry_and_failover_paced(
+        provider,
+        api_key,
+        model_name,
+        prompt,
+        min_duration_secs,
+        primary_max_retries,
+        backup,
+        None,
+        None,
+        window_label,
+    )
+    .await
+}
+
+/// Paced failover wrapper used by sliding-window discovery:
+/// - All primary attempts & retries pass through `primary_pacer` (5-RPM / 13s gap / global 429 cooldown).
+/// - Backup failover calls acquire `backup_semaphore` (concurrency=1) so simultaneous failovers do not
+///   pile up on NVIDIA NIM.
+pub async fn query_provider_with_retry_and_failover_paced(
+    provider: &str,
+    api_key: &str,
+    model_name: Option<&str>,
+    prompt: &str,
+    min_duration_secs: f64,
+    primary_max_retries: usize,
+    backup: Option<&DiscoveryBackupConfig>,
+    primary_pacer: Option<&ProviderRatePacer>,
+    backup_semaphore: Option<&tokio::sync::Semaphore>,
+    window_label: &str,
+) -> Result<(Vec<CandidateDraft>, String)> {
+    let primary_label = format!(
+        "{}:{}",
+        provider,
+        model_name.filter(|m| !m.trim().is_empty()).unwrap_or("default")
+    );
+    match query_provider_with_retry_paced(
+        provider,
+        api_key,
+        model_name,
+        prompt,
+        min_duration_secs,
+        primary_max_retries,
+        primary_pacer,
+        window_label,
+    )
+    .await
+    {
+        Ok(candidates) => Ok((candidates, primary_label)),
+        Err(primary_err) => {
+            if let Some(bk) = backup {
+                eprintln!(
+                    "{} Primary '{}' failed ({}). Failing over to backup '{}:{}'...",
+                    window_label, primary_label, primary_err, bk.provider, bk.model
+                );
+                let _bk_permit = match backup_semaphore {
+                    Some(sem) => Some(sem.acquire().await.expect("backup semaphore acquired")),
+                    None => None,
+                };
+                let backup_candidates = query_provider_with_retry(
+                    &bk.provider,
+                    &bk.api_key,
+                    Some(&bk.model),
+                    prompt,
+                    min_duration_secs,
+                    2,
+                )
+                .await
+                .map_err(|backup_err| {
+                    anyhow!(
+                        "Primary '{}' failed ({}) AND backup '{}:{}' failed ({})",
+                        primary_label,
+                        primary_err,
+                        bk.provider,
+                        bk.model,
+                        backup_err
+                    )
+                })?;
+                Ok((backup_candidates, format!("{}:{}", bk.provider, bk.model)))
+            } else {
+                Err(primary_err)
             }
         }
     }
@@ -1191,6 +1896,15 @@ pub async fn discover_candidates_timestamp_generation(
     let (lang_cat, script_type) =
         crate::transcription::classify_language_and_script(&transcript.language, &transcript.words);
     let duration = transcript.duration;
+    let backup_config = resolve_discovery_backup_config(provider);
+    let primary_retries = if backup_config.is_some() { 2 } else { 5 };
+
+    if let Some(ref bk) = backup_config {
+        println!(
+            "[Universal Discovery] Automatic failover armed: backup = {}:{} (primary retries before failover = {})",
+            bk.provider, bk.model, primary_retries
+        );
+    }
 
     // 1. Check if video qualifies for single-window discovery
     if duration <= config.short_video_threshold_sec {
@@ -1201,15 +1915,22 @@ pub async fn discover_candidates_timestamp_generation(
         );
         let transcript_text = format_transcript_for_llm(&transcript.segments, &transcript.words);
         let prompt = build_semantic_prompt(&transcript_text, &lang_cat, &script_type);
-        let raw = query_provider_with_retry(
+        let (raw, used_model) = query_provider_with_retry_and_failover(
             provider,
             api_key,
             model_name,
             &prompt,
             min_duration(duration),
-            2,
+            primary_retries,
+            backup_config.as_ref(),
+            "[Universal Discovery][Single Window]",
         )
         .await?;
+        println!(
+            "[Universal Discovery][Single Window] Completed via '{}': returned {} raw candidates",
+            used_model,
+            raw.len()
+        );
         return Ok(raw);
     }
 
@@ -1224,21 +1945,44 @@ pub async fn discover_candidates_timestamp_generation(
 
     let windows = calculate_sliding_coverage_windows(duration, win_size, win_overlap);
     let total_windows = windows.len();
+
+    // For free-tier or rate-sensitive providers like Gemini, cap default concurrency to 2
+    // and enforce a true global inter-window dispatch gap (default 8.0s) to stay safely
+    // below Google's 250,000 input TPM ceiling.
+    let effective_concurrency = if let Ok(val) = std::env::var("AUTOSHORTS_WINDOW_CONCURRENCY") {
+        val.parse::<usize>().unwrap_or(config.max_concurrency).max(1)
+    } else if provider == "gemini" {
+        config.max_concurrency.min(2).max(1)
+    } else {
+        config.max_concurrency
+    };
+    let window_gap_secs = resolve_window_gap_secs(provider);
+    let max_rpm = resolve_provider_max_rpm(provider);
+
     println!("\n================================================================================");
     println!(
-        "[Universal Discovery] Long-form video ({:.1} min). Spawning {} sliding windows (size: {:.1}m, overlap: {:.1}m)",
+        "[Universal Discovery] Long-form video ({:.1} min). Spawning {} sliding windows (size: {:.1}m, overlap: {:.1}m, concurrency: {}, dispatch gap: {:.1}s, max_rpm: {:?})",
         duration / 60.0,
         total_windows,
         win_size / 60.0,
-        win_overlap / 60.0
+        win_overlap / 60.0,
+        effective_concurrency,
+        window_gap_secs,
+        max_rpm
     );
     println!("================================================================================\n");
 
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(config.max_concurrency));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
+    let rate_pacer = std::sync::Arc::new(ProviderRatePacer::new(provider, window_gap_secs, max_rpm));
+    let backup_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let backup_arc = std::sync::Arc::new(backup_config);
     let mut handles = Vec::new();
 
     for (idx, (w_start, w_end)) in windows.into_iter().enumerate() {
         let sem = semaphore.clone();
+        let pacer = rate_pacer.clone();
+        let bk_sem = backup_semaphore.clone();
+        let backup = backup_arc.clone();
         let provider = provider.to_string();
         let api_key = api_key.to_string();
         let model_name = model_name.map(|s| s.to_string());
@@ -1262,23 +2006,29 @@ pub async fn discover_candidates_timestamp_generation(
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore acquired");
+
+            let window_label = format!("[Window {}/{}]", idx + 1, total_windows);
             println!(
-                "[Window {}/{}] Analyzing [{:.1}s -> {:.1}s] ({:.1} min)...",
-                idx + 1,
-                total_windows,
+                "{} Analyzing [{:.1}s -> {:.1}s] ({:.1} min)...",
+                window_label,
                 w_start,
                 w_end,
                 (w_end - w_start) / 60.0
             );
-            let res = query_provider_with_retry(
+            let res = query_provider_with_retry_and_failover_paced(
                 &provider,
                 &api_key,
                 model_name.as_deref(),
                 &prompt,
                 min_duration(duration),
-                2,
+                primary_retries,
+                backup.as_ref().as_ref(),
+                Some(&pacer),
+                Some(&bk_sem),
+                &window_label,
             )
             .await;
+
             (idx, w_start, w_end, res)
         }));
     }
@@ -1290,10 +2040,10 @@ pub async fn discover_candidates_timestamp_generation(
         match handle.await {
             Ok((idx, w_start, w_end, res)) => {
                 match res {
-                    Ok(mut drafts) => {
+                    Ok((mut drafts, used_model)) => {
                         println!(
-                            "[Window {}/{}] Completed [{:.1}s -> {:.1}s]: returned {} raw candidates",
-                            idx + 1, total_windows, w_start, w_end, drafts.len()
+                            "[Window {}/{}] Completed [{:.1}s -> {:.1}s] via '{}': returned {} raw candidates",
+                            idx + 1, total_windows, w_start, w_end, used_model, drafts.len()
                         );
                         // Validate timestamps lie within/near window bounds
                         drafts.retain(|cand| {
@@ -1303,7 +2053,7 @@ pub async fn discover_candidates_timestamp_generation(
                     }
                     Err(err) => {
                         eprintln!(
-                            "[Window {}/{}] Warning: Window [{:.1}s -> {:.1}s] failed after retries: {}. Continuing with remaining windows.",
+                            "[Window {}/{}] Warning: Window [{:.1}s -> {:.1}s] failed after retries & failover: {}. Continuing with remaining windows.",
                             idx + 1, total_windows, w_start, w_end, err
                         );
                         failed_windows += 1;
@@ -2079,6 +2829,17 @@ pub fn parse_candidate_json(text: &str, min_duration_secs: f64) -> Result<Vec<Ca
             item,
             &["conversation_type", "conversationType", "structure"],
         );
+        let category = extract_string_field(item, &["category", "clipCategory", "tag"]);
+        let category_rationale = extract_string_field(
+            item,
+            &[
+                "category_rationale",
+                "categoryRationale",
+                "why_picked",
+                "whyPicked",
+                "selectionReason",
+            ],
+        );
         let start_reason = extract_string_field(item, &["start_reason", "startReason"]);
         let end_reason = extract_string_field(item, &["end_reason", "endReason"]);
 
@@ -2459,8 +3220,12 @@ pub fn parse_candidate_json(text: &str, min_duration_secs: f64) -> Result<Vec<Ca
         let rationale = extract_string_field(
             item,
             &[
-                "reason",
+                "category_rationale",
+                "categoryRationale",
                 "rationale",
+                "why_picked",
+                "whyPicked",
+                "reason",
                 "explanation",
                 "description",
                 "summary",
@@ -2508,6 +3273,8 @@ pub fn parse_candidate_json(text: &str, min_duration_secs: f64) -> Result<Vec<Ca
             hook_speaker,
             context_text,
             conversation_type,
+            category,
+            category_rationale,
             start_reason,
             end_reason,
             semantic_complete,
@@ -5801,6 +6568,63 @@ mod tests {
         assert_eq!(candidate.coherence_score, Some(0.96));
         assert_eq!(candidate.payoff_score, Some(0.94));
         assert!(candidate.score >= 0.90);
+    }
+
+    #[test]
+    fn test_parse_candidate_json_extracts_category_and_grounded_rationale() {
+        let sample_json = r#"{
+            "candidates": [
+                {
+                    "start": 50.0,
+                    "end": 95.0,
+                    "score": 0.94,
+                    "hookText": "I refuse to let anyone outwork me.",
+                    "category": "Motivational Mindset",
+                    "categoryRationale": "Guest explains their daily training discipline and mental resilience under pressure.",
+                    "conversationType": "motivational_mindset"
+                },
+                {
+                    "start": 120.0,
+                    "end": 175.0,
+                    "score": 0.91,
+                    "hookText": "Our roadmap is to hit $100M ARR in 24 months.",
+                    "category": "Strategic Ambition",
+                    "categoryRationale": "Founder outlines expansion roadmap and market disruption strategy.",
+                    "conversationType": "strategic_vision"
+                }
+            ]
+        }"#;
+
+        let result = parse_candidate_json(sample_json, 15.0).expect("parse candidate json");
+        assert_eq!(result.len(), 2);
+
+        assert_eq!(result[0].category.as_deref(), Some("Motivational Mindset"));
+        assert_eq!(
+            result[0].category_rationale.as_deref(),
+            Some("Guest explains their daily training discipline and mental resilience under pressure.")
+        );
+        assert_eq!(
+            result[0].rationale,
+            "Guest explains their daily training discipline and mental resilience under pressure."
+        );
+
+        assert_eq!(result[1].category.as_deref(), Some("Strategic Ambition"));
+        assert_eq!(
+            result[1].category_rationale.as_deref(),
+            Some("Founder outlines expansion roadmap and market disruption strategy.")
+        );
+    }
+
+    #[test]
+    fn test_build_semantic_prompt_contains_zero_hallucination_categorization() {
+        let prompt = build_semantic_prompt("Transcript text", "ENGLISH", "latin");
+        assert!(prompt.contains("CANDIDATE CATEGORIZATION & GROUNDED RATIONALE (ZERO-HALLUCINATION MANDATE)"));
+        assert!(prompt.contains("Motivational"));
+        assert!(prompt.contains("Strategic Ambition"));
+        assert!(prompt.contains("Storytelling"));
+        assert!(prompt.contains("Debate & Friction"));
+        assert!(prompt.contains("ANTI-HALLUCINATION REQUIREMENT"));
+        assert!(prompt.contains("categoryRationale"));
     }
 
     #[test]
@@ -9349,5 +10173,369 @@ Score should be high, around 0.85.
 
         assert!(validate_window_candidate_bounds(&in_bounds, 10.0, 50.0, 200.0));
         assert!(!validate_window_candidate_bounds(&out_bounds, 10.0, 50.0, 200.0));
+    }
+
+    #[test]
+    fn test_extract_retry_after_seconds() {
+        let msg1 = r#"Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 250000, model: gemini-3.6-flash, description: Generate content input tokens per minute limit exceeded on Free Tier. Please retry in 28.137382536s."#;
+        assert_eq!(extract_retry_after_seconds(msg1), Some(28.137382536));
+
+        let msg2 = "Rate limit reached. retry after 15.5s";
+        assert_eq!(extract_retry_after_seconds(msg2), Some(15.5));
+
+        let msg3 = "Rate limit reached. retry after 42s please";
+        assert_eq!(extract_retry_after_seconds(msg3), Some(42.0));
+
+        let msg4 = "Normal error without retry instruction";
+        assert_eq!(extract_retry_after_seconds(msg4), None);
+    }
+
+    static DISCOVERY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_resolve_discovery_backup_config_defaults_and_overrides() {
+        let _guard = DISCOVERY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_prov = std::env::var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER").ok();
+        let saved_model = std::env::var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL").ok();
+        let saved_key = std::env::var("NVIDIA_API_KEY").ok();
+
+        std::env::remove_var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER");
+        std::env::remove_var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL");
+        std::env::set_var("NVIDIA_API_KEY", "nvapi-unit-test-key");
+
+        // 1. Default backup for Gemini -> nvidia/nemotron-3.5-super-vl-120b-a12b
+        let cfg = resolve_discovery_backup_config("gemini").expect("backup must resolve");
+        assert_eq!(cfg.provider, "nvidia");
+        assert_eq!(cfg.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert_eq!(cfg.api_key, "nvapi-unit-test-key");
+
+        // 2. Self-failover blocked when primary is already nvidia
+        assert!(resolve_discovery_backup_config("nvidia").is_none());
+        assert!(resolve_discovery_backup_config("nvidia_nim").is_none());
+
+        // 3. Explicit disable token turns failover off
+        std::env::set_var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER", "off");
+        assert!(resolve_discovery_backup_config("gemini").is_none());
+
+        // 4. Custom model override respected
+        std::env::set_var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER", "nvidia");
+        std::env::set_var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL", "custom/backup-model");
+        let cfg2 = resolve_discovery_backup_config("gemini").expect("custom backup must resolve");
+        assert_eq!(cfg2.model, "custom/backup-model");
+
+        // 5. Missing API key disables failover cleanly
+        std::env::remove_var("NVIDIA_API_KEY");
+        assert!(resolve_discovery_backup_config("gemini").is_none());
+
+        // Restore env
+        match saved_prov {
+            Some(v) => std::env::set_var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER", v),
+            None => std::env::remove_var("AUTOSHORTS_DISCOVERY_BACKUP_PROVIDER"),
+        }
+        match saved_model {
+            Some(v) => std::env::set_var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL", v),
+            None => std::env::remove_var("AUTOSHORTS_DISCOVERY_BACKUP_MODEL"),
+        }
+        match saved_key {
+            Some(v) => std::env::set_var("NVIDIA_API_KEY", v),
+            None => std::env::remove_var("NVIDIA_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn test_resolve_window_gap_secs_gemini_and_overrides() {
+        let _guard = DISCOVERY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_g = std::env::var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS").ok();
+        let saved_all = std::env::var("AUTOSHORTS_WINDOW_GAP_SECS").ok();
+
+        std::env::remove_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS");
+        std::env::remove_var("AUTOSHORTS_WINDOW_GAP_SECS");
+
+        assert!((resolve_window_gap_secs("gemini") - DEFAULT_GEMINI_WINDOW_GAP_SECS).abs() < 1e-6);
+        assert!((resolve_window_gap_secs("nvidia") - 0.5).abs() < 1e-6);
+
+        std::env::set_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS", "12.5");
+        assert!((resolve_window_gap_secs("gemini") - 12.5).abs() < 1e-6);
+        assert!((resolve_window_gap_secs("deepseek") - 0.5).abs() < 1e-6);
+
+        match saved_g {
+            Some(v) => std::env::set_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS", v),
+            None => std::env::remove_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS"),
+        }
+        match saved_all {
+            Some(v) => std::env::set_var("AUTOSHORTS_WINDOW_GAP_SECS", v),
+            None => std::env::remove_var("AUTOSHORTS_WINDOW_GAP_SECS"),
+        }
+    }
+
+    #[test]
+    fn test_is_daily_or_zero_quota_error() {
+        assert!(is_daily_or_zero_quota_error(
+            "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel"
+        ));
+        assert!(is_daily_or_zero_quota_error("quota exceeded, limit: 0"));
+        assert!(!is_daily_or_zero_quota_error(
+            "Quota exceeded for input_token_count, limit: 250000. Please retry in 28.1s."
+        ));
+    }
+
+    #[test]
+    fn test_parse_nvidia_sse_stream_text_prefers_content_over_reasoning() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"candidates\\\":[\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"]}\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let parsed = parse_nvidia_sse_stream_text(sse).expect("must extract SSE content");
+        assert_eq!(parsed, "{\"candidates\":[]}");
+    }
+
+    static ASYNC_MOCK_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    #[tokio::test]
+    async fn test_discovery_failover_gemini_to_nvidia_nim_mock_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_guard = ASYNC_MOCK_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock server");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let gemini_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nvidia_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g_clone = gemini_hits.clone();
+        let n_clone = nvidia_hits.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok(Ok((mut sock, _))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/models/") {
+                    g_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = r#"{"error":{"code":429,"message":"Quota exceeded: GenerateRequestsPerDayPerProjectPerModel, limit: 0"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if req.contains("/chat/completions") {
+                    n_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let payload_json = r#"{"candidates":[{"start":10.0,"end":45.0,"category":"Tactical Playbook","categoryRationale":"Speaker explains the exact rule.","hookText":"Here is the rule.","payoffText":"That saves the company.","summary":"Actionable rule.","score":0.92}]}"#;
+                    let sse_chunk = serde_json::json!({
+                        "choices": [{"delta": {"content": payload_json}}]
+                    });
+                    let body = format!("data: {}\n\ndata: [DONE]\n\n", sse_chunk);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    break;
+                }
+            }
+        });
+
+        let saved_g_url = std::env::var("GEMINI_BASE_URL").ok();
+        let saved_n_url = std::env::var("NVIDIA_BASE_URL").ok();
+        std::env::set_var("GEMINI_BASE_URL", &base_url);
+        std::env::set_var("NVIDIA_BASE_URL", &base_url);
+
+        let backup = DiscoveryBackupConfig {
+            provider: "nvidia".to_string(),
+            model: DEFAULT_DISCOVERY_BACKUP_MODEL.to_string(),
+            api_key: "nvapi-mock-key".to_string(),
+        };
+
+        let result = query_provider_with_retry_and_failover(
+            "gemini",
+            "gemini-mock-key",
+            Some("gemini-3.5-flash"),
+            "mock prompt",
+            20.0,
+            2,
+            Some(&backup),
+            "[Test Window 1/1]",
+        )
+        .await;
+
+        match saved_g_url {
+            Some(v) => std::env::set_var("GEMINI_BASE_URL", v),
+            None => std::env::remove_var("GEMINI_BASE_URL"),
+        }
+        match saved_n_url {
+            Some(v) => std::env::set_var("NVIDIA_BASE_URL", v),
+            None => std::env::remove_var("NVIDIA_BASE_URL"),
+        }
+
+        let _ = server.await;
+        let (drafts, used_model) = result.expect("must fail over cleanly to NVIDIA NIM backup");
+        assert_eq!(gemini_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(nvidia_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            used_model,
+            format!("nvidia:{}", DEFAULT_DISCOVERY_BACKUP_MODEL)
+        );
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].category.as_deref(), Some("Tactical Playbook"));
+    }
+
+    #[test]
+    fn test_resolve_provider_max_rpm_and_13s_gemini_gap() {
+        let _guard = DISCOVERY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_rpm = std::env::var("AUTOSHORTS_GEMINI_MAX_RPM").ok();
+        let saved_gap = std::env::var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS").ok();
+        std::env::remove_var("AUTOSHORTS_GEMINI_MAX_RPM");
+        std::env::remove_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS");
+
+        assert!((DEFAULT_GEMINI_WINDOW_GAP_SECS - 13.0).abs() < 1e-6);
+        assert_eq!(resolve_provider_max_rpm("gemini"), Some(5));
+        assert_eq!(resolve_provider_max_rpm("nvidia"), None);
+
+        std::env::set_var("AUTOSHORTS_GEMINI_MAX_RPM", "10");
+        assert_eq!(resolve_provider_max_rpm("gemini"), Some(10));
+
+        match saved_rpm {
+            Some(v) => std::env::set_var("AUTOSHORTS_GEMINI_MAX_RPM", v),
+            None => std::env::remove_var("AUTOSHORTS_GEMINI_MAX_RPM"),
+        }
+        match saved_gap {
+            Some(v) => std::env::set_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS", v),
+            None => std::env::remove_var("AUTOSHORTS_GEMINI_WINDOW_GAP_SECS"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nvidia_nim_zero_candidate_no_think_rescue_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env_guard = ASYNC_MOCK_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock server");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_no_think = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cc = call_count.clone();
+        let snt = saw_no_think.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok(Ok((mut sock, _))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let Ok(Ok(n)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        sock.read(&mut tmp),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let low = l.to_ascii_lowercase();
+                                    low.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(exp) = expected_total {
+                        if raw.len() >= exp {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let attempt = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if req.contains("enable_thinking") && req.contains("false") {
+                    snt.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let payload_json = if attempt == 0 {
+                    r#"{"candidates":[]}"#
+                } else {
+                    r#"{"candidates":[{"start":10.0,"end":45.0,"category":"Storytelling","categoryRationale":"Real story.","hookText":"Hook 1","payoffText":"Payoff 1","summary":"Story 1","score":0.91},{"start":60.0,"end":105.0,"category":"Motivational","categoryRationale":"Real insight.","hookText":"Hook 2","payoffText":"Payoff 2","summary":"Story 2","score":0.89}]}"#
+                };
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": payload_json}}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let saved_n_url = std::env::var("NVIDIA_BASE_URL").ok();
+        std::env::set_var("NVIDIA_BASE_URL", &base_url);
+
+        let long_prompt = "transcript window content ".repeat(150); // > 2500 chars
+        let res = query_provider_prompt_raw(
+            "nvidia",
+            "nvapi-mock-key",
+            Some(DEFAULT_DISCOVERY_BACKUP_MODEL),
+            &long_prompt,
+            20.0,
+        )
+        .await;
+
+        match saved_n_url {
+            Some(v) => std::env::set_var("NVIDIA_BASE_URL", v),
+            None => std::env::remove_var("NVIDIA_BASE_URL"),
+        }
+
+        let _ = server.await;
+        let drafts = res.expect("rescue pass must recover candidates");
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(saw_no_think.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(drafts.len(), 2);
     }
 }

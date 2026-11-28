@@ -12,7 +12,9 @@ from pathlib import Path
 
 from .models import Draft, Packaging, Scene
 
-FONT_DIR = Path(__file__).resolve().parents[2] / 'assets' / 'fonts'
+FONT_DIR = Path(__file__).resolve().parent / 'assets' / 'fonts'
+if not FONT_DIR.exists():
+    FONT_DIR = Path(__file__).resolve().parents[2] / 'assets' / 'fonts'
 # Use the bundled variable font's actual family (name ID 1). Its preferred
 # family (name ID 16) silently falls back on CoreText and older Fontconfig.
 FONT = 'Noto Sans SC Thin'

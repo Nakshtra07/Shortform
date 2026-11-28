@@ -43,6 +43,7 @@ Core Architectural Invariants:
 """
 
 import sys
+sys.dont_write_bytecode = True
 import os
 import traceback
 import time

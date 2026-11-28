@@ -158,9 +158,10 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
     if html_template in ('editorial', 'street'):
         from . import packaging_html
         class TemplateRegistryError(RuntimeError): pass
-        def get(t): return None
         try:
-            entry = get(html_template)
+            entry = packaging_html.get_template(html_template)
+            if entry is None:
+                raise TemplateRegistryError(f"Unknown template: {html_template}")
             overlay_grade = (entry.base.grade or '') if (entry and hasattr(entry, 'base') and entry.base) else ''
             overlay_job = packaging_html.prepare_overlay(
                 project_id, html_template, draft.packaging,
@@ -327,7 +328,7 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
                 cmd += ['-an']
             cmd += ['-t', str(sum(durations)), '-movflags', '+faststart', '-y', str(partial)]
             project_cancellation.run(cmd, check=True, capture_output=True, timeout=max(180, sum(durations)*2))
-            def append_outro(src, dst, **kw): shutil.copy2(str(src), str(dst)) if Path(src).resolve() != Path(dst).resolve() else None; return False
+            from .publish_export import append_outro
             outro_applied = append_outro(partial, output, width=w, height=h, enabled=brand_outro)
             if brand_outro and not outro_applied:
                 warnings.append('品牌片尾未能添加，已保留成片')

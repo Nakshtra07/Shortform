@@ -163,7 +163,8 @@ impl SpeakerIntelligenceEngine {
 
     /// Compute SHA256 hash of the source file (cache key).
     pub fn compute_source_hash(&self, source_path: &str) -> Result<String> {
-        let file = std::fs::File::open(source_path).context("opening source file for hashing")?;
+        let file = std::fs::File::open(source_path)
+            .with_context(|| format!("opening source file '{}' for hashing", source_path))?;
         let mut reader = BufReader::new(file);
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 8192];
@@ -558,6 +559,8 @@ the next run will retry diarization.",
         // `Command::new(...)` must be bound to a `let` before the builder chain
         // borrows it, otherwise the temporary Command is dropped mid-chain.
         let mut cmd = std::process::Command::new(&python);
+        cmd.arg("-B");
+        crate::media::configure_python_command(&mut cmd);
         cmd.arg(&script_path)
             .arg(&input_path)
             .arg("--deepgram-key")

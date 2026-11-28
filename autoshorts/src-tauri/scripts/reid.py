@@ -9,6 +9,7 @@ Model: OSNet (torchreid) — MIT license, lightweight (~2.2M params)
 """
 
 import sys
+sys.dont_write_bytecode = True
 import os
 import cv2
 import numpy as np
@@ -110,17 +111,35 @@ def extract_embedding_batch(model: torch.nn.Module, crops: List[np.ndarray], dev
     if not tensors:
         return [None] * len(crops)
     
-    # Batch inference
-    batch = torch.cat(tensors, dim=0).to(device)
-    
-    with torch.no_grad():
-        features = model(batch)
-        # Global average pooling if needed
-        if features.dim() == 4:
-            features = F.adaptive_avg_pool2d(features, (1, 1))
-            features = features.view(features.size(0), -1)
-        # L2 normalize
-        features = F.normalize(features, p=2, dim=1)
+    # Batch inference with OOM defense
+    try:
+        batch = torch.cat(tensors, dim=0).to(device)
+        with torch.no_grad():
+            features = model(batch)
+            if features.dim() == 4:
+                features = F.adaptive_avg_pool2d(features, (1, 1))
+                features = features.view(features.size(0), -1)
+            features = F.normalize(features, p=2, dim=1)
+    except Exception as e:
+        if "out of memory" in str(e).lower():
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            sys.stderr.write(f"[ReID] CUDA OOM during inference ({e}); fallback to CPU for this batch\n")
+            cpu_model = model.to("cpu")
+            cpu_batch = torch.cat(tensors, dim=0).to("cpu")
+            with torch.no_grad():
+                features = cpu_model(cpu_batch)
+                if features.dim() == 4:
+                    features = F.adaptive_avg_pool2d(features, (1, 1))
+                    features = features.view(features.size(0), -1)
+                features = F.normalize(features, p=2, dim=1)
+            if device != "cpu" and torch.cuda.is_available():
+                try:
+                    model.to(device)
+                except Exception:
+                    pass
+        else:
+            raise
     
     results = [None] * len(crops)
     for idx, feat_idx in enumerate(valid_indices):
@@ -164,23 +183,26 @@ class ReIDManager:
             List of embeddings (512,) or None for each track
         """
         crops = []
+        frame_h, frame_w = frame.shape[:2]
         for track in tracks:
             bbox = track.get("bbox")
             if bbox is None:
                 crops.append(None)
                 continue
-            x, y, w, h = bbox
+            x, y, w, h = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
             if w <= 0 or h <= 0:
                 crops.append(None)
                 continue
-            # Clamp to frame
-            h, h_frame = frame.shape[:2]
-            x = max(0, min(x, h_frame - 1))
-            y = max(0, min(y, h_frame - 1))
-            w = max(1, min(w, h_frame - x))
-            h = max(1, min(h, h - y))
-            crop = frame[y:y+h, x:x+w]
-            crops.append(crop)
+            # Clamp bbox strictly within frame bounds
+            x1 = max(0, min(x, frame_w - 1))
+            y1 = max(0, min(y, frame_h - 1))
+            x2 = max(x1 + 1, min(x + w, frame_w))
+            y2 = max(y1 + 1, min(y + h, frame_h))
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0 or crop.shape[0] == 0 or crop.shape[1] == 0:
+                crops.append(None)
+            else:
+                crops.append(crop)
         
         return extract_embedding_batch(self.model, crops, self.device)
     

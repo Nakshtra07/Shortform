@@ -377,7 +377,7 @@ pub fn get_caption_template(id: &str) -> Option<CaptionTemplate> {
 /// Convert hex color string like "#FFFFFF" or "#00FF66" to ASS inline format `&HBBGGRR&`.
 pub fn hex_to_ass_inline(hex: &str) -> String {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
+    if clean.len() == 6 && clean.is_ascii() && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         let r = &clean[0..2];
         let g = &clean[2..4];
         let b = &clean[4..6];
@@ -390,7 +390,7 @@ pub fn hex_to_ass_inline(hex: &str) -> String {
 /// Convert hex color string like "#FFFFFF" to ASS header format `&H00BBGGRR`.
 pub fn hex_to_ass_header(hex: &str) -> String {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
+    if clean.len() == 6 && clean.is_ascii() && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         let r = &clean[0..2];
         let g = &clean[2..4];
         let b = &clean[4..6];
@@ -1488,6 +1488,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     } else {
                         BhaukalRole::Emphasis
                     };
+                } else {
+                    // With caption intel present, words without semantic proof
+                    // must never be assigned Hero, Metric, or Payoff.
+                    roles[i] = BhaukalRole::Normal;
                 }
             }
         }
@@ -3111,6 +3115,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 mod tests {
     use super::*;
     use crate::models::TranscriptWord;
+
+    #[test]
+    fn test_hex_to_ass_multibyte_no_panic() {
+        // "अअ" is 6 bytes in UTF-8: 3 bytes each
+        let input = "अअ";
+        assert_eq!(input.len(), 6);
+        let res1 = hex_to_ass_inline(input);
+        assert_eq!(res1, "&HFFFFFF&");
+        let res2 = hex_to_ass_header(input);
+        assert_eq!(res2, "&H00FFFFFF");
+    }
 
     #[test]
     fn test_wrap_words_into_lines_cinematic_vlog_constraints() {
@@ -4795,6 +4810,24 @@ mod tests {
             "step 2 = context + keyword"
         );
         assert!(body[2].ends_with("}make"), "step 3 = completed phrase");
+    }
+
+    #[test]
+    fn test_bhaukal_intel_non_emphasized_words_remain_normal() {
+        // When caption intel is provided with an empty emphasis set,
+        // no word should receive the Hero fontsize (\fs76).
+        let words = vec![
+            bhaukal_word("just", 0.0, 0.3),
+            bhaukal_word("regular", 0.3, 0.6),
+        ];
+        let t6 = bhaukal_template();
+        let intel = bhaukal_intel(vec![], vec![], vec![]);
+        let ass =
+            generate_bhaukal_ass_with_framing_and_intel(&words, 0.0, 2.0, &t6, None, Some(&intel));
+        assert!(
+            !ass.contains(r"\fs76"),
+            "non-emphasized words must not receive Hero typography when caption intel is present"
+        );
     }
 
     #[test]

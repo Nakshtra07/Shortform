@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sys
+sys.dont_write_bytecode = True
 import traceback
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ from autoclip_studio import (
     render_draft,
     TITLE_STYLES,
 )
-from autoclip_studio.publish_export import _probe, to_srt_time
+from autoclip_studio.publish_export import _probe, to_srt_time, SUBTITLE_STYLES
 from autoclip_studio.project_cancellation import project_directory
 
 logger = logging.getLogger("autoclip_adapter")
@@ -272,17 +273,46 @@ def build_draft_and_scene(
     cand = payload["candidate"]
     config = payload.get("presentation_config") or {}
 
-    strategy_id = config.get("platform_strategy") or "douyin"
+    strategy_id = config.get("platform_strategy") or config.get("platform") or "douyin"
     strat = platform_strategy(strategy_id)
 
-    subtitle_style = config.get("subtitle_style") or strat.subtitle_style
-    title_style = config.get("title_style") or strat.title_style
-    title_motion = (
-        config.get("title_motion")
-        if config.get("title_motion") is not None
-        else strat.title_motion
+    subtitle_style = (
+        config.get("subtitle_style")
+        or config.get("subtitleLook")
+        or "clean"
     )
-    template_name = config.get("template") or strat.template
+    if subtitle_style not in SUBTITLE_STYLES:
+        subtitle_style = "clean"
+
+    valid_title_styles = set(TITLE_STYLES) | {"plain", "impact", "card"}
+    title_style = config.get("title_style") or "plain"
+    if title_style not in valid_title_styles:
+        title_style = "plain"
+
+    title_motion = bool(config.get("title_motion", False))
+    template_name = config.get("template") or "none"
+
+    # Landscape platforms (e.g. bilibili, youtube_long) must not receive portrait packaging
+    # templates. The ASS coordinate system in packaging_render.py is hardcoded for
+    # 1080x1920; applying it to a 1920x1080 canvas produces stretched/off-screen text.
+    if strat.aspect == "landscape" and template_name in ("interview_zh", "podcast_en"):
+        logger.warning(
+            "[autoclip_adapter] Landscape platform '%s' is incompatible with portrait "
+            "packaging template '%s'; falling back to standalone (no packaging).",
+            strategy_id,
+            template_name,
+        )
+        template_name = "none"
+
+    layout_val = config.get("layout") or strat.layout
+    # Portrait interview configurations require the window layout (4:3 at y=560).
+    # Platform defaults (douyin=blur, tiktok=crop, youtube_shorts=crop) are incompatible
+    # with interview packaging geometry — override to "window" for portrait canvas.
+    if template_name == "interview_zh" and strat.aspect == "portrait":
+        layout_val = "window"
+
+    if layout_val not in ("fit", "crop", "blur", "window"):
+        layout_val = "fit"
 
     start_sec = float(cand["start_sec"])
     end_sec = float(cand["end_sec"])
@@ -332,10 +362,6 @@ def build_draft_and_scene(
     title_str = (cand.get("hook") or "Untitled")[:200].strip()
     if not title_str:
         title_str = "Untitled"
-
-    layout_val = config.get("layout") or strat.layout
-    if layout_val not in ("fit", "crop", "blur", "window"):
-        layout_val = "fit"
 
     draft = Draft(
         id=cand_id,

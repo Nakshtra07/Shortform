@@ -346,6 +346,10 @@ pub struct CandidateDraft {
     #[serde(default)]
     pub conversation_type: Option<String>,
     #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub category_rationale: Option<String>,
+    #[serde(default)]
     pub start_reason: Option<String>,
     #[serde(default)]
     pub end_reason: Option<String>,
@@ -525,6 +529,10 @@ pub struct CandidateDraft {
     /// position. Persisted for reproducible tie-breaks and diagnostics.
     #[serde(default)]
     pub scoring_id: Option<String>,
+    /// Model identifier that produced the authoritative final score
+    /// (e.g. "nvidia/nemotron-3-ultra-550b-a55b" or "stepfun-ai/step-5-preview").
+    #[serde(default)]
+    pub score_model: Option<String>,
 }
 
 /// Central configuration for the verified hook pipeline thresholds.
@@ -605,9 +613,93 @@ pub struct WindowDiscoveryConfig {
     pub reze_targeted_extraction: bool,
     /// Maximum candidate regions to extract from detected spans (default: 4)
     pub reze_max_extracted_regions: usize,
+    /// Inter-window pacing delay in seconds (default: 0.0s).
+    /// Used by rate-limited providers (e.g. Gemini Free Tier) to prevent 250k TPM quota exhaustion.
+    pub pacing_delay_sec: f64,
 }
 
+pub const NVIDIA_NIM_WINDOW_DURATION_SEC: f64 = 240.0;
+pub const NVIDIA_NIM_WINDOW_OVERLAP_SEC: f64 = 45.0;
+pub const NVIDIA_NIM_WINDOW_STEP_SEC: f64 = 195.0;
+pub const NVIDIA_NIM_MAX_CONCURRENCY: usize = 1;
+
+/// Default concurrency for Gemini candidate discovery.
+/// Defaults to 1 to protect against Free Tier 250,000 TPM limit exhaustion on concurrent windows.
+/// Can be overridden via `GEMINI_DISCOVERY_MAX_CONCURRENCY` env variable.
+pub const GEMINI_DISCOVERY_MAX_CONCURRENCY: usize = 1;
+
+/// Default pacing delay between sliding windows for Gemini candidate discovery.
+/// Defaults to 6.0 seconds to prevent cumulative Tokens-Per-Minute (250,000 TPM) quota exhaustion on long-form content.
+/// Can be overridden via `GEMINI_DISCOVERY_PACING_SECS` env variable.
+pub const GEMINI_DISCOVERY_PACING_SECS: f64 = 6.0;
+
 impl WindowDiscoveryConfig {
+    /// Returns the provider-adapted discovery configuration.
+    ///
+    /// - For NVIDIA NIM candidate discovery (`provider` in "nvidia", "nvidia_nim", "stepfun"):
+    ///   - 240.0s (4 min) window duration
+    ///   - 45.0s window overlap (195.0s step)
+    ///   - 1 max concurrent in-flight request
+    /// - For Gemini candidate discovery (`provider` == "gemini"):
+    ///   - Defaults to concurrency 1 (free-tier 250k TPM protection), keeping standard window durations.
+    /// - For all other providers (Claude, OpenAI, Groq, Ollama), returns `self` unchanged (concurrency 3).
+    pub fn for_provider(&self, provider: &str) -> Self {
+        let trimmed_prov = provider.trim().to_ascii_lowercase();
+        if matches!(trimmed_prov.as_str(), "nvidia" | "nvidia_nim" | "stepfun") {
+            let win_sec = std::env::var("NVIDIA_DISCOVERY_WINDOW_SEC")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(NVIDIA_NIM_WINDOW_DURATION_SEC);
+            let overlap_sec = std::env::var("NVIDIA_DISCOVERY_OVERLAP_SEC")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(NVIDIA_NIM_WINDOW_OVERLAP_SEC);
+            let concurrency = std::env::var("NVIDIA_DISCOVERY_MAX_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(NVIDIA_NIM_MAX_CONCURRENCY);
+
+            Self {
+                short_video_threshold_sec: win_sec,
+                medium_window_sec: win_sec,
+                medium_overlap_sec: overlap_sec,
+                long_window_sec: win_sec,
+                long_overlap_sec: overlap_sec,
+                extra_long_window_sec: win_sec,
+                extra_long_overlap_sec: overlap_sec,
+                max_concurrency: concurrency,
+                ..self.clone()
+            }
+        } else if trimmed_prov == "gemini" {
+            let concurrency = std::env::var("GEMINI_DISCOVERY_MAX_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(GEMINI_DISCOVERY_MAX_CONCURRENCY);
+            let pacing = std::env::var("GEMINI_DISCOVERY_PACING_SECS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(GEMINI_DISCOVERY_PACING_SECS);
+            let min_cands = std::env::var("GEMINI_CANDIDATES_PER_WINDOW_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4);
+            let max_cands = std::env::var("GEMINI_CANDIDATES_PER_WINDOW_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5);
+
+            Self {
+                max_concurrency: concurrency,
+                pacing_delay_sec: pacing,
+                candidates_per_window_min: min_cands,
+                candidates_per_window_max: max_cands,
+                ..self.clone()
+            }
+        } else {
+            self.clone()
+        }
+    }
+
     pub fn window_and_overlap_for_duration(&self, duration: f64) -> (f64, f64) {
         if duration > 7200.0 {
             // Extra-long: >2 hours -> use finer 3-min windows
@@ -644,8 +736,8 @@ impl Default for WindowDiscoveryConfig {
             extra_long_window_sec: 90.0,
             extra_long_overlap_sec: 15.0,
             max_concurrency: 3,
-            candidates_per_window_min: 2,
-            candidates_per_window_max: 4,
+            candidates_per_window_min: 4,
+            candidates_per_window_max: 5,
             min_candidate_score: 0.65,
             max_total_selected: 12,
             discovery_mode: DiscoveryMode::TimestampGeneration,
@@ -659,6 +751,7 @@ impl Default for WindowDiscoveryConfig {
             reze_long_form_only: true,
             reze_targeted_extraction: true,
             reze_max_extracted_regions: 4,
+            pacing_delay_sec: 0.0,
         }
     }
 }

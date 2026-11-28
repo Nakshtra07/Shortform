@@ -19,7 +19,7 @@ import os
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .project_cancellation import ProjectDeleted
@@ -32,6 +32,47 @@ logger = logging.getLogger(__name__)
 
 PAGES = 2
 OVERLAY_CACHE_BYTES = 512 * 1024 * 1024
+
+
+@dataclass
+class TemplateCanvas:
+    overlay_px: tuple[int, int] = (1080, 1920)
+
+
+@dataclass
+class TemplateBase:
+    grade: str = ''
+
+
+@dataclass
+class TemplateEntry:
+    name: str
+    canvas: TemplateCanvas = field(default_factory=TemplateCanvas)
+    base: TemplateBase = field(default_factory=TemplateBase)
+
+
+SUPPORTED_HTML_TEMPLATES = {
+    'editorial': TemplateEntry(name='editorial'),
+    'street': TemplateEntry(name='street'),
+}
+
+
+def get_template(t: str):
+    return SUPPORTED_HTML_TEMPLATES.get(t)
+
+
+def blocking_reason(template: str = 'classic', features: dict | None = None, runtime_ready: bool | None = None) -> str | None:
+    if template not in SUPPORTED_HTML_TEMPLATES:
+        return 'flag_off'
+    ASSET_ROOT = Path(__file__).resolve().parent / 'assets' / 'templates'
+    if not (ASSET_ROOT / template / 'index.html').is_file() and not runtime_ready:
+        return 'template_missing'
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        if not runtime_ready:
+            return 'runtime_missing'
+    return None
 
 
 @dataclass
@@ -360,9 +401,10 @@ async def _playwright_frames(template: str, fill: dict, frame_count: int, fps: i
 
     def launch_kwargs(): return {}
     ASSET_ROOT = Path(__file__).resolve().parent / 'assets' / 'templates'
-    def get(t): return None
-
-    width, height = get(template).canvas.overlay_px
+    tmpl = get_template(template)
+    if tmpl is None:
+        raise OverlayEncodeError('capture')
+    width, height = tmpl.canvas.overlay_px
     page_url = (ASSET_ROOT / template / 'index.html').as_uri()
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(**launch_kwargs())
@@ -404,7 +446,6 @@ def prepare_overlay(project_id: str, template: str, packaging, duration: float, 
     is that overlay work, not the rest of the render.
     """
     def build_fill(*a, **k): return None
-    def blocking_reason(*a, **k): return None
 
     started_wall = time.monotonic()
     requested = template if template in {'editorial', 'street'} else 'classic'
@@ -412,7 +453,7 @@ def prepare_overlay(project_id: str, template: str, packaging, duration: float, 
     def finish(job: OverlayJob) -> OverlayJob:
         return _stamp(job, started_wall)
 
-    reason = blocking_reason(features, runtime_ready=True if capture else None)
+    reason = blocking_reason(template, features, runtime_ready=True if capture else None)
     if reason:
         return finish(_downgrade(reason, requested=requested))
     if template not in {'editorial', 'street'}:
