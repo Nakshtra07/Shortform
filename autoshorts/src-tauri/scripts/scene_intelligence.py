@@ -14,6 +14,7 @@ engine's own cut detection and safety logic remain authoritative.
 
 import os
 import sys
+sys.dont_write_bytecode = True
 import json
 import time
 import hashlib

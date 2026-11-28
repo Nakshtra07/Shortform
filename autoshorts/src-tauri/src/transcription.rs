@@ -13,13 +13,62 @@ pub fn ends_with_sentence_terminator(text: &str) -> bool {
     trimmed.ends_with(SENTENCE_TERMINATORS)
 }
 
+fn contains_english_indicators(words: &[TranscriptWord]) -> bool {
+    const ENGLISH_STOPWORDS: &[&str] = &[
+        "the", "and", "to", "of", "in", "that", "you", "it", "with", "as", "for", "on", "are",
+        "this", "be", "at", "from", "was", "have", "not", "what", "is", "we", "can", "your",
+        "our", "business", "they", "people", "would", "about", "there", "all", "which", "if",
+        "so", "my", "one", "do", "like", "tell", "give", "me", "how", "up", "out", "an",
+    ];
+    let mut english_matches = 0;
+    for w in words {
+        let cleaned = w.text.to_lowercase();
+        let cleaned = cleaned.trim_matches(|c: char| !c.is_alphabetic());
+        if ENGLISH_STOPWORDS.contains(&cleaned) {
+            english_matches += 1;
+            if english_matches >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_roman_hindi_indicators(words: &[TranscriptWord]) -> bool {
+    const HINDI_ROMAN_STOPWORDS: &[&str] = &[
+        "hai", "hain", "kya", "yeh", "woh", "hota", "hoti", "hote", "karte", "karti",
+        "karta", "hum", "aap", "tum", "mera", "meri", "mere", "apna", "apni", "apne",
+        "nahi", "nahin", "tha", "thi", "the", "ka", "ki", "ke", "ko", "se", "mein",
+        "bhi", "par", "toh", "aur", "lekin", "kyun", "kaise", "kuch",
+    ];
+    let mut hindi_matches = 0;
+    for w in words {
+        let cleaned = w.text.to_lowercase();
+        let cleaned = cleaned.trim_matches(|c: char| !c.is_alphabetic());
+        if HINDI_ROMAN_STOPWORDS.contains(&cleaned) {
+            hindi_matches += 1;
+            if hindi_matches >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Multi-signal Language & Script Classifier
 /// Combines ASR metadata + Devanagari Unicode character count + Latin token count
 /// to categorize transcript into: ENGLISH, HINDI, HINGLISH, or MULTILINGUAL
 /// and script into: devanagari, latin, mixed, or roman_hindi
 pub fn classify_language_and_script(asr_lang: &str, words: &[TranscriptWord]) -> (String, String) {
     if words.is_empty() {
-        return (asr_lang.to_uppercase(), "latin".to_string());
+        return (
+            if asr_lang.to_lowercase().starts_with("hi") {
+                "HINDI".to_string()
+            } else {
+                "ENGLISH".to_string()
+            },
+            "latin".to_string(),
+        );
     }
 
     let mut devanagari_chars = 0usize;
@@ -47,14 +96,27 @@ pub fn classify_language_and_script(asr_lang: &str, words: &[TranscriptWord]) ->
     let devanagari_ratio = devanagari_chars as f64 / total_chars as f64;
     let latin_ratio = latin_chars as f64 / total_chars as f64;
 
-    let (lang, script) = if devanagari_ratio > 0.65 {
+    let has_english_indicators = contains_english_indicators(words);
+    let has_roman_hindi_indicators = contains_roman_hindi_indicators(words);
+
+    let (lang, script) = if devanagari_ratio > 0.60 {
+        // Clear majority Devanagari script -> Hindi
         ("HINDI".to_string(), "devanagari".to_string())
-    } else if devanagari_ratio > 0.10 && latin_ratio > 0.15 {
+    } else if devanagari_ratio >= 0.15 && latin_ratio >= 0.15 {
+        // Genuine mix of Devanagari and Latin -> Hinglish
         ("HINGLISH".to_string(), "mixed".to_string())
-    } else if devanagari_ratio > 0.05 {
+    } else if devanagari_ratio >= 0.25 {
+        // Substantial Devanagari without matched Latin
         ("MULTILINGUAL".to_string(), "mixed".to_string())
-    } else if asr_lang.to_lowercase().starts_with("hi") && devanagari_ratio < 0.02 {
+    } else if latin_ratio >= 0.70 && has_english_indicators {
+        // Predominantly Latin text containing standard English vocabulary -> English.
+        // Guards against stray Devanagari ASR hallucinations or misleading asr_lang metadata.
+        ("ENGLISH".to_string(), "latin".to_string())
+    } else if asr_lang.to_lowercase().starts_with("hi") && has_roman_hindi_indicators && !has_english_indicators {
+        // Explicitly Hindi ASR with verified Roman Hindi vocabulary
         ("HINGLISH".to_string(), "roman_hindi".to_string())
+    } else if asr_lang.to_lowercase().starts_with("hi") && devanagari_ratio > 0.10 {
+        ("HINGLISH".to_string(), "mixed".to_string())
     } else {
         ("ENGLISH".to_string(), "latin".to_string())
     };
@@ -110,12 +172,137 @@ pub fn validate_transcript_quality(transcript: &NormalizedTranscript) -> Result<
     Ok(())
 }
 
-pub async fn transcribe_deepgram(audio_path: &str, api_key: &str) -> Result<NormalizedTranscript> {
-    let audio_file = std::path::Path::new(audio_path);
-    let bytes = tokio::fs::read(audio_path)
-        .await
-        .with_context(|| format!("reading audio file {audio_path}"))?;
+/// Maximum payload size before switching to chunked transcription.
+/// Deepgram edge servers enforce an upload stream timeout (~60-120s); payloads over 20 MB
+/// risk HTTP 408 SLOW_UPLOAD timeouts on consumer connections.
+pub const DEEPGRAM_DIRECT_MAX_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
+/// Maximum audio duration (seconds) before switching to chunked transcription.
+pub const DEEPGRAM_DIRECT_MAX_DURATION_SEC: f64 = 1200.0; // 20 minutes
+
+/// Nominal duration of each sliced audio chunk during chunked transcription.
+pub const DEEPGRAM_CHUNK_DURATION_SEC: f64 = 900.0; // 15 minutes
+
+/// Calculates non-overlapping sequential chunks for long audio transcription.
+pub fn calculate_transcription_chunks(duration: f64, max_chunk_sec: f64) -> Vec<(f64, f64)> {
+    let mut chunks = Vec::new();
+    if duration <= 0.0 {
+        return chunks;
+    }
+    let chunk_size = if max_chunk_sec <= 0.0 { 900.0 } else { max_chunk_sec };
+    let mut cursor = 0.0;
+    while cursor < duration {
+        let end = (cursor + chunk_size).min(duration);
+        chunks.push((cursor, end - cursor));
+        cursor = end;
+    }
+    chunks
+}
+
+/// Helper that posts a single audio payload to Deepgram, attempting Nova-3 first and falling back to Nova-2.
+async fn transcribe_deepgram_payload(
+    client: &reqwest::Client,
+    bytes: &[u8],
+    content_type: &str,
+    api_key: &str,
+    lang_query: &str,
+    log_prefix: &str,
+) -> Result<NormalizedTranscript> {
+    // Attempt 1: Primary Nova-3
+    let primary_url = format!(
+        "https://api.deepgram.com/v1/listen?model=nova-3&{}&smart_format=true&diarize=true&punctuate=true&filler_words=true",
+        lang_query
+    );
+    println!("{log_prefix} Calling primary endpoint: Nova-3 ({lang_query})...");
+
+    let primary_response = client
+        .post(&primary_url)
+        .header("Authorization", format!("Token {api_key}"))
+        .header("Content-Type", content_type)
+        .header("Content-Length", bytes.len().to_string())
+        .body(bytes.to_vec())
+        .send()
+        .await;
+
+    let mut final_value = None;
+    let mut is_slow_upload = false;
+
+    if let Ok(resp) = primary_response {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Ok(candidate_transcript) = normalize_deepgram(val.clone()) {
+                    if let Ok(()) = validate_transcript_quality(&candidate_transcript) {
+                        println!(
+                            "{log_prefix} Primary Nova-3 transcription succeeded with {} words.",
+                            candidate_transcript.words.len()
+                        );
+                        return Ok(candidate_transcript);
+                    } else {
+                        println!("{log_prefix} [Quality Gate] Nova-3 transcript failed quality check. Trying fallback endpoint...");
+                        final_value = Some(val);
+                    }
+                }
+            }
+        } else {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::REQUEST_TIMEOUT || body.contains("SLOW_UPLOAD") {
+                is_slow_upload = true;
+            }
+            println!("{log_prefix} [Warning] Primary Nova-3 request failed ({status}): {body}. Attempting fallback endpoint...");
+        }
+    }
+
+    if is_slow_upload {
+        return Err(anyhow!("SLOW_UPLOAD: Deepgram upload timed out (408 Request Timeout)"));
+    }
+
+    // Attempt 2: Fallback to Nova-2
+    let fallback_url = format!(
+        "https://api.deepgram.com/v1/listen?model=nova-2&{}&smart_format=true&diarize=true&punctuate=true&filler_words=true",
+        lang_query
+    );
+    println!("{log_prefix} Calling fallback endpoint: Nova-2 ({lang_query})...");
+
+    let fallback_response = client
+        .post(&fallback_url)
+        .header("Authorization", format!("Token {api_key}"))
+        .header("Content-Type", content_type)
+        .header("Content-Length", bytes.len().to_string())
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .context("calling Deepgram fallback")?;
+
+    if !fallback_response.status().is_success() {
+        let status = fallback_response.status();
+        let body = fallback_response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::REQUEST_TIMEOUT || body.contains("SLOW_UPLOAD") {
+            return Err(anyhow!("SLOW_UPLOAD: Deepgram fallback upload timed out (408 Request Timeout)"));
+        }
+        if let Some(val) = final_value {
+            println!("{log_prefix} [Warning] Fallback failed ({status}): {body}. Returning initial transcript.");
+            return normalize_deepgram(val);
+        }
+        return Err(anyhow!("Deepgram transcription failed ({status}): {body}"));
+    }
+
+    let val: Value = fallback_response
+        .json()
+        .await
+        .context("parsing Deepgram fallback response")?;
+    normalize_deepgram(val)
+}
+
+/// Slices and transcribes long audio in manageable chunks, re-basing timestamps to global video time.
+pub async fn transcribe_deepgram_chunked(
+    audio_path: &str,
+    api_key: &str,
+    total_duration: f64,
+    lang_query: &str,
+) -> Result<NormalizedTranscript> {
+    let audio_file = std::path::Path::new(audio_path);
+    let audio_dir = audio_file.parent().unwrap_or_else(|| std::path::Path::new("."));
     let ext = audio_file
         .extension()
         .and_then(|e| e.to_str())
@@ -131,12 +318,275 @@ pub async fn transcribe_deepgram(audio_path: &str, api_key: &str) -> Result<Norm
         _ => "audio/mp3",
     };
 
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
+        .build()
+        .context("building HTTP client for Deepgram")?;
+
+    let effective_duration = if total_duration > 0.0 {
+        total_duration
+    } else {
+        crate::media::probe_media(audio_path)
+            .ok()
+            .and_then(|p| p.duration_sec)
+            .unwrap_or(0.0)
+    };
+
+    let chunks = calculate_transcription_chunks(effective_duration, DEEPGRAM_CHUNK_DURATION_SEC);
+    if chunks.is_empty() {
+        return Err(anyhow!("Cannot chunk audio: invalid duration {effective_duration}s"));
+    }
+
+    println!("\n================================================================================");
+    println!(
+        "[Deepgram Chunked] Partitioning long audio ({:.1} min) into {} chunks (~{:.1} min each) for 100% reliable upload",
+        effective_duration / 60.0,
+        chunks.len(),
+        DEEPGRAM_CHUNK_DURATION_SEC / 60.0
+    );
+    println!("================================================================================\n");
+
+    let ffmpeg_bin = crate::media::find_ffmpeg_cmd().unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+    let run_uuid = uuid::Uuid::new_v4().to_string();
+    let short_uuid = &run_uuid[..8];
+
+    let mut all_words = Vec::new();
+    let mut all_speakers = BTreeSet::new();
+    let mut dominant_lang = String::new();
+    let mut failed_chunks = 0;
+
+    for (idx, &(chunk_start, chunk_len)) in chunks.iter().enumerate() {
+        let chunk_filename = format!("dg_chunk_{}_{:03}.{}", short_uuid, idx, ext);
+        let chunk_path = audio_dir.join(&chunk_filename);
+
+        // 1. Slice audio chunk using FFmpeg stream copy
+        let mut slice_cmd = std::process::Command::new(&ffmpeg_bin);
+        slice_cmd.args([
+            "-y",
+            "-ss",
+            &format!("{:.3}", chunk_start),
+            "-t",
+            &format!("{:.3}", chunk_len),
+            "-i",
+            audio_path,
+            "-c",
+            "copy",
+        ])
+        .arg(&chunk_path);
+
+        let slice_out = crate::proc_guard::run_bounded(
+            &mut slice_cmd,
+            std::time::Duration::from_secs(60),
+            "deepgram/slice_chunk",
+        );
+
+        let copy_failed = slice_out.as_ref().map(|o| !o.success).unwrap_or(true)
+            || !chunk_path.exists()
+            || std::fs::metadata(&chunk_path).map(|m| m.len() == 0).unwrap_or(true);
+
+        if copy_failed {
+            let mut transcode_cmd = std::process::Command::new(&ffmpeg_bin);
+            transcode_cmd.args([
+                "-y",
+                "-ss",
+                &format!("{:.3}", chunk_start),
+                "-t",
+                &format!("{:.3}", chunk_len),
+                "-i",
+                audio_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+            ]);
+            if ext == "opus" {
+                transcode_cmd.args(["-c:a", "libopus", "-b:a", "24k"]);
+            } else {
+                transcode_cmd.args(["-c:a", "libmp3lame", "-b:a", "32k"]);
+            }
+            transcode_cmd.arg(&chunk_path);
+            let _ = crate::proc_guard::run_bounded(
+                &mut transcode_cmd,
+                std::time::Duration::from_secs(120),
+                "deepgram/slice_transcode",
+            );
+        }
+
+        let chunk_bytes = match tokio::fs::read(&chunk_path).await {
+            Ok(b) => b,
+            Err(e) => {
+                println!(
+                    "[Deepgram Chunked Warning] Failed to read chunk {}/{}: {e}. Skipping.",
+                    idx + 1,
+                    chunks.len()
+                );
+                failed_chunks += 1;
+                let _ = tokio::fs::remove_file(&chunk_path).await;
+                continue;
+            }
+        };
+
+        println!(
+            "[Deepgram Chunked] Uploading chunk {}/{} (start: {:.1}s, dur: {:.1}s, size: {:.2} MB)...",
+            idx + 1,
+            chunks.len(),
+            chunk_start,
+            chunk_len,
+            chunk_bytes.len() as f64 / 1_048_576.0
+        );
+
+        let mut chunk_result = None;
+        for attempt in 1..=3 {
+            let prefix = format!("[Deepgram Chunked][{}/{}]", idx + 1, chunks.len());
+            match transcribe_deepgram_payload(&client, &chunk_bytes, content_type, api_key, lang_query, &prefix).await {
+                Ok(t) => {
+                    chunk_result = Some(t);
+                    break;
+                }
+                Err(e) => {
+                    println!(
+                        "[Deepgram Chunked Warning] Chunk {}/{} attempt {} failed: {e}",
+                        idx + 1,
+                        chunks.len(),
+                        attempt
+                    );
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
+                    }
+                }
+            }
+        }
+
+        let _ = tokio::fs::remove_file(&chunk_path).await;
+
+        if let Some(t) = chunk_result {
+            if dominant_lang.is_empty() && !t.language.is_empty() {
+                dominant_lang = t.language;
+            }
+            for spk in t.speakers {
+                all_speakers.insert(spk);
+            }
+            for mut word in t.words {
+                word.start += chunk_start;
+                word.end += chunk_start;
+                all_words.push(word);
+            }
+        } else {
+            failed_chunks += 1;
+        }
+    }
+
+    if all_words.is_empty() {
+        return Err(anyhow!(
+            "Chunked transcription failed: all {} chunks produced 0 words (failed_chunks={})",
+            chunks.len(),
+            failed_chunks
+        ));
+    }
+
+    all_words.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    all_words.dedup_by(|a, b| {
+        (a.start - b.start).abs() < 0.05
+            && (a.end - b.end).abs() < 0.05
+            && a.text.eq_ignore_ascii_case(&b.text)
+    });
+
+    let (classified_lang, _script) = classify_language_and_script(&dominant_lang, &all_words);
+    let final_language = if classified_lang == "ENGLISH" {
+        "en".to_string()
+    } else if classified_lang == "HINDI" {
+        "hi".to_string()
+    } else if classified_lang == "HINGLISH" || classified_lang == "MULTILINGUAL" {
+        "hi-en".to_string()
+    } else {
+        dominant_lang
+    };
+
+    let segments = build_segments(&all_words);
+    let final_duration = if effective_duration > 0.0 {
+        effective_duration
+    } else {
+        all_words.last().map(|w| w.end).unwrap_or(0.0)
+    };
+
+    println!(
+        "[Deepgram Chunked] Complete! Stitched {} chunks into {} words across {:.1}s (language: {}).",
+        chunks.len(),
+        all_words.len(),
+        final_duration,
+        final_language
+    );
+
+    Ok(NormalizedTranscript {
+        language: final_language,
+        duration: final_duration,
+        speakers: all_speakers.into_iter().collect(),
+        words: all_words,
+        segments,
+        raw_words: None,
+        correction_metadata: None,
+    })
+}
+
+pub async fn transcribe_deepgram(audio_path: &str, api_key: &str) -> Result<NormalizedTranscript> {
+    let audio_file = std::path::Path::new(audio_path);
+    let ext = audio_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp3".to_string());
+
+    let content_type = match ext.as_str() {
+        "mp3" => "audio/mp3",
+        "m4a" | "mp4" => "audio/m4a",
+        "ogg" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        _ => "audio/mp3",
+    };
+
+    let file_size = std::fs::metadata(audio_path).map(|m| m.len()).unwrap_or(0);
+    let probed_duration = crate::media::probe_media(audio_path)
+        .ok()
+        .and_then(|p| p.duration_sec)
+        .unwrap_or(0.0);
+
+    // Resolve language parameter: allow env override (e.g. DEEPGRAM_LANGUAGE or AUTOSHORTS_TRANSCRIPTION_LANG).
+    // By default, use "detect_language=true" for automatic detection instead of hardcoding "language=multi" or "language=hi".
+    let lang_query = std::env::var("AUTOSHORTS_TRANSCRIPTION_LANG")
+        .or_else(|_| std::env::var("DEEPGRAM_LANGUAGE"))
+        .ok()
+        .map(|l| format!("language={}", l.trim()))
+        .unwrap_or_else(|| "detect_language=true".to_string());
+
+    let should_chunk = file_size > DEEPGRAM_DIRECT_MAX_BYTES
+        || (probed_duration > DEEPGRAM_DIRECT_MAX_DURATION_SEC && probed_duration > 0.0);
+
+    if should_chunk {
+        println!(
+            "[Deepgram] Long-form audio detected ({:.1} min, {:.1} MB > threshold {:.1} min / {:.1} MB). Using chunked transcription pipeline.",
+            probed_duration / 60.0,
+            file_size as f64 / 1_048_576.0,
+            DEEPGRAM_DIRECT_MAX_DURATION_SEC / 60.0,
+            DEEPGRAM_DIRECT_MAX_BYTES as f64 / 1_048_576.0
+        );
+        return transcribe_deepgram_chunked(audio_path, api_key, probed_duration, &lang_query).await;
+    }
+
     println!(
         "[Deepgram] Uploading audio payload: {} ({} bytes, Content-Type: {})",
         audio_path,
-        bytes.len(),
+        file_size,
         content_type
     );
+
+    let bytes = tokio::fs::read(audio_path)
+        .await
+        .with_context(|| format!("reading audio file {audio_path}"))?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
@@ -146,73 +596,20 @@ pub async fn transcribe_deepgram(audio_path: &str, api_key: &str) -> Result<Norm
         .build()
         .context("building HTTP client for Deepgram")?;
 
-    // Attempt 1: Primary Nova-3 with multilingual code-switching support
-    let primary_url = "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&diarize=true&punctuate=true&filler_words=true";
-    println!("[Deepgram] Calling primary endpoint: Nova-3 (multilingual)...");
-
-    let primary_response = client
-        .post(primary_url)
-        .header("Authorization", format!("Token {api_key}"))
-        .header("Content-Type", content_type)
-        .header("Content-Length", bytes.len().to_string())
-        .body(bytes.clone())
-        .send()
-        .await;
-
-    let mut final_value = None;
-
-    if let Ok(resp) = primary_response {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Ok(candidate_transcript) = normalize_deepgram(val.clone()) {
-                    if let Ok(()) = validate_transcript_quality(&candidate_transcript) {
-                        println!(
-                            "[Deepgram] Primary Nova-3 transcription succeeded with {} words.",
-                            candidate_transcript.words.len()
-                        );
-                        return Ok(candidate_transcript);
-                    } else {
-                        println!("[Deepgram Quality Gate] Nova-3 transcript failed quality check. Trying fallback endpoint...");
-                        final_value = Some(val);
-                    }
-                }
+    match transcribe_deepgram_payload(&client, &bytes, content_type, api_key, &lang_query, "[Deepgram]").await {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let err_str = e.to_string();
+            if err_str.contains("SLOW_UPLOAD") {
+                println!(
+                    "[Deepgram Warning] Monolithic upload encountered SLOW_UPLOAD (408). Automatically switching to chunked transcription pipeline..."
+                );
+                transcribe_deepgram_chunked(audio_path, api_key, probed_duration, &lang_query).await
+            } else {
+                Err(e)
             }
-        } else {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            println!("[Deepgram Warning] Primary Nova-3 request failed ({status}): {body}. Attempting fallback endpoint...");
         }
     }
-
-    // Attempt 2: Fallback to Nova-2 with Hindi language parameter
-    let fallback_url = "https://api.deepgram.com/v1/listen?model=nova-2&language=hi&smart_format=true&diarize=true&punctuate=true&filler_words=true";
-    println!("[Deepgram] Calling fallback endpoint: Nova-2 (language=hi)...");
-
-    let fallback_response = client
-        .post(fallback_url)
-        .header("Authorization", format!("Token {api_key}"))
-        .header("Content-Type", content_type)
-        .header("Content-Length", bytes.len().to_string())
-        .body(bytes)
-        .send()
-        .await
-        .context("calling Deepgram fallback")?;
-
-    if !fallback_response.status().is_success() {
-        let status = fallback_response.status();
-        let body = fallback_response.text().await.unwrap_or_default();
-        if let Some(val) = final_value {
-            println!("[Deepgram Warning] Fallback failed ({status}): {body}. Returning initial transcript.");
-            return normalize_deepgram(val);
-        }
-        return Err(anyhow!("Deepgram transcription failed ({status}): {body}"));
-    }
-
-    let val: Value = fallback_response
-        .json()
-        .await
-        .context("parsing Deepgram fallback response")?;
-    normalize_deepgram(val)
 }
 
 fn normalize_deepgram(value: Value) -> Result<NormalizedTranscript> {
@@ -272,7 +669,9 @@ fn normalize_deepgram(value: Value) -> Result<NormalizedTranscript> {
     }
 
     let (classified_lang, _script) = classify_language_and_script(&detected_lang, &words);
-    let language = if classified_lang == "HINDI" {
+    let language = if classified_lang == "ENGLISH" {
+        "en".to_string()
+    } else if classified_lang == "HINDI" {
         "hi".to_string()
     } else if classified_lang == "HINGLISH" || classified_lang == "MULTILINGUAL" {
         "hi-en".to_string()
@@ -342,23 +741,23 @@ pub fn find_python_command() -> Option<String> {
         &["python3", "python"]
     };
 
-    for &cmd in candidates {
-        if let Ok(out) = std::process::Command::new(cmd)
-            .args(["-c", "import whisper"])
-            .output()
-        {
-            if out.status.success() {
-                return Some(cmd.to_string());
+    let probe_budget = std::time::Duration::from_secs(3);
+    for &cmd_name in candidates {
+        let mut cmd = std::process::Command::new(cmd_name);
+        cmd.args(["-c", "import whisper"]);
+        if let Ok(out) = crate::proc_guard::run_bounded(&mut cmd, probe_budget, "probe/python_whisper") {
+            if out.success {
+                return Some(cmd_name.to_string());
             }
         }
     }
-    for &cmd in candidates {
-        if std::process::Command::new(cmd)
-            .arg("--version")
-            .output()
-            .is_ok()
-        {
-            return Some(cmd.to_string());
+    for &cmd_name in candidates {
+        let mut cmd = std::process::Command::new(cmd_name);
+        cmd.arg("--version");
+        if let Ok(out) = crate::proc_guard::run_bounded(&mut cmd, probe_budget, "probe/python_version") {
+            if out.success {
+                return Some(cmd_name.to_string());
+            }
         }
     }
     None
@@ -371,9 +770,12 @@ pub fn whisper_cli_exists() -> bool {
         &["whisper"]
     };
 
-    for &cmd in candidates {
-        if let Ok(out) = std::process::Command::new(cmd).arg("--help").output() {
-            if out.status.success() {
+    let probe_budget = std::time::Duration::from_secs(3);
+    for &cmd_name in candidates {
+        let mut cmd = std::process::Command::new(cmd_name);
+        cmd.arg("--help");
+        if let Ok(out) = crate::proc_guard::run_bounded(&mut cmd, probe_budget, "probe/whisper_cli") {
+            if out.success {
                 return true;
             }
         }
@@ -388,12 +790,12 @@ pub fn whisper_python_exists() -> bool {
         &["python3", "python"]
     };
 
-    for &cmd in candidates {
-        if let Ok(out) = std::process::Command::new(cmd)
-            .args(["-c", "import whisper"])
-            .output()
-        {
-            if out.status.success() {
+    let probe_budget = std::time::Duration::from_secs(3);
+    for &cmd_name in candidates {
+        let mut cmd = std::process::Command::new(cmd_name);
+        cmd.args(["-c", "import whisper"]);
+        if let Ok(out) = crate::proc_guard::run_bounded(&mut cmd, probe_budget, "probe/whisper_python") {
+            if out.success {
                 return true;
             }
         }
@@ -458,6 +860,17 @@ fn normalize_whisper_raw_json(raw: serde_json::Value) -> Result<NormalizedTransc
             }
         }
     }
+
+    let (classified_lang, _script) = classify_language_and_script(&language, &words);
+    let language = if classified_lang == "ENGLISH" {
+        "en".to_string()
+    } else if classified_lang == "HINDI" {
+        "hi".to_string()
+    } else if classified_lang == "HINGLISH" || classified_lang == "MULTILINGUAL" {
+        "hi-en".to_string()
+    } else {
+        language
+    };
 
     Ok(NormalizedTranscript {
         language,
@@ -598,7 +1011,10 @@ if __name__ == "__main__":
 
         tokio::task::spawn_blocking(move || {
             let python_bin = find_python_command().unwrap_or_else(|| "python".to_string());
-            let output = std::process::Command::new(&python_bin)
+            let mut cmd = std::process::Command::new(&python_bin);
+            cmd.arg("-B");
+            crate::media::configure_python_command(&mut cmd);
+            let output = cmd
                 .arg(&script_path_str)
                 .arg(&audio_path)
                 .arg(&output_json_path_str)
@@ -618,11 +1034,23 @@ if __name__ == "__main__":
 
             let json_bytes =
                 std::fs::read(&output_json_path_str).context("reading output transcript JSON")?;
-            let transcript: NormalizedTranscript =
+            let mut transcript: NormalizedTranscript =
                 serde_json::from_slice(&json_bytes).context("parsing output transcript JSON")?;
 
             // Cleanup temp file
             let _ = std::fs::remove_file(&output_json_path_str);
+
+            let (classified_lang, _script) =
+                classify_language_and_script(&transcript.language, &transcript.words);
+            transcript.language = if classified_lang == "ENGLISH" {
+                "en".to_string()
+            } else if classified_lang == "HINDI" {
+                "hi".to_string()
+            } else if classified_lang == "HINGLISH" || classified_lang == "MULTILINGUAL" {
+                "hi-en".to_string()
+            } else {
+                transcript.language
+            };
 
             Ok(transcript)
         })
@@ -991,5 +1419,229 @@ mod tests {
         assert!(ends_with_sentence_terminator("Awesome!"));
         assert!(!ends_with_sentence_terminator("comma,"));
         assert!(!ends_with_sentence_terminator("word"));
+    }
+
+    #[test]
+    fn test_classify_language_and_script_english_with_hi_asr_lang() {
+        let words = vec![
+            TranscriptWord {
+                text: "What".to_string(),
+                start: 0.0,
+                end: 0.3,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "is".to_string(),
+                start: 0.3,
+                end: 0.5,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "your".to_string(),
+                start: 0.5,
+                end: 0.8,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "business".to_string(),
+                start: 0.8,
+                end: 1.4,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "model?".to_string(),
+                start: 1.4,
+                end: 1.9,
+                speaker: Some("S1".to_string()),
+            },
+        ];
+        // Even if ASR metadata reported "hi", the vocabulary and script are clearly English
+        let (cat, script) = classify_language_and_script("hi", &words);
+        assert_eq!(cat, "ENGLISH");
+        assert_eq!(script, "latin");
+    }
+
+    #[test]
+    fn test_classify_language_and_script_english_with_minor_stray_devanagari() {
+        let words = vec![
+            TranscriptWord {
+                text: "We".to_string(),
+                start: 0.0,
+                end: 0.2,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "can".to_string(),
+                start: 0.2,
+                end: 0.4,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "build".to_string(),
+                start: 0.4,
+                end: 0.8,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "this".to_string(),
+                start: 0.8,
+                end: 1.0,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "product".to_string(),
+                start: 1.0,
+                end: 1.5,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "और".to_string(), // stray 1-word hallucination
+                start: 1.5,
+                end: 1.7,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "scale".to_string(),
+                start: 1.7,
+                end: 2.1,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "fast.".to_string(),
+                start: 2.1,
+                end: 2.5,
+                speaker: Some("S1".to_string()),
+            },
+        ];
+        let (cat, script) = classify_language_and_script("en", &words);
+        assert_eq!(cat, "ENGLISH");
+        assert_eq!(script, "latin");
+    }
+
+    #[test]
+    fn test_normalize_deepgram_english_with_hi_detected_lang() {
+        let sample_json: serde_json::Value = serde_json::json!({
+            "metadata": {
+                "language": "hi", // Deepgram wrongly claimed hi
+                "duration": 5.0
+            },
+            "results": {
+                "channels": [
+                    {
+                        "detected_language": "hi",
+                        "alternatives": [
+                            {
+                                "transcript": "What is your main strategy for growth?",
+                                "words": [
+                                    { "word": "what", "punctuated_word": "What", "start": 0.0, "end": 0.3, "speaker": 0 },
+                                    { "word": "is", "punctuated_word": "is", "start": 0.3, "end": 0.5, "speaker": 0 },
+                                    { "word": "your", "punctuated_word": "your", "start": 0.5, "end": 0.8, "speaker": 0 },
+                                    { "word": "main", "punctuated_word": "main", "start": 0.8, "end": 1.1, "speaker": 0 },
+                                    { "word": "strategy", "punctuated_word": "strategy", "start": 1.1, "end": 1.6, "speaker": 0 },
+                                    { "word": "for", "punctuated_word": "for", "start": 1.6, "end": 1.8, "speaker": 0 },
+                                    { "word": "growth", "punctuated_word": "growth?", "start": 1.8, "end": 2.2, "speaker": 0 }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let normalized = normalize_deepgram(sample_json).expect("Failed to normalize Deepgram JSON");
+        // Must be normalized to "en" despite the erroneous "hi" in metadata
+        assert_eq!(normalized.language, "en");
+    }
+
+    #[test]
+    fn test_calculate_transcription_chunks_long_and_short() {
+        // 1. Long 7008s video (Dr. Daniel Amen podcast that triggered 408 SLOW_UPLOAD)
+        let long_chunks = calculate_transcription_chunks(7008.0, 900.0);
+        assert_eq!(long_chunks.len(), 8);
+        assert_eq!(long_chunks[0], (0.0, 900.0));
+        assert_eq!(long_chunks[1], (900.0, 900.0));
+        assert_eq!(long_chunks[6], (5400.0, 900.0));
+        assert_eq!(long_chunks[7], (6300.0, 708.0));
+
+        let mut total_covered = 0.0;
+        for &(start, dur) in &long_chunks {
+            assert_eq!(start, total_covered);
+            total_covered += dur;
+        }
+        assert_eq!(total_covered, 7008.0);
+
+        // 2. Short 5-minute video (fits in single 900s chunk)
+        let short_chunks = calculate_transcription_chunks(300.0, 900.0);
+        assert_eq!(short_chunks.len(), 1);
+        assert_eq!(short_chunks[0], (0.0, 300.0));
+
+        // 3. Edge case: 0 duration
+        let zero_chunks = calculate_transcription_chunks(0.0, 900.0);
+        assert!(zero_chunks.is_empty());
+    }
+
+    #[test]
+    fn test_chunked_words_rebasing_and_segment_continuity() {
+        let chunk0_words = vec![
+            TranscriptWord {
+                text: "Welcome".to_string(),
+                start: 0.0,
+                end: 0.5,
+                speaker: Some("S1".to_string()),
+            },
+            TranscriptWord {
+                text: "everyone.".to_string(),
+                start: 0.5,
+                end: 1.0,
+                speaker: Some("S1".to_string()),
+            },
+        ];
+
+        let chunk1_words_raw = vec![
+            TranscriptWord {
+                text: "This".to_string(),
+                start: 0.2, // relative to chunk1 start
+                end: 0.6,
+                speaker: Some("S2".to_string()),
+            },
+            TranscriptWord {
+                text: "is".to_string(),
+                start: 0.6,
+                end: 0.9,
+                speaker: Some("S2".to_string()),
+            },
+            TranscriptWord {
+                text: "chapter".to_string(),
+                start: 0.9,
+                end: 1.4,
+                speaker: Some("S2".to_string()),
+            },
+            TranscriptWord {
+                text: "two.".to_string(),
+                start: 1.4,
+                end: 1.8,
+                speaker: Some("S2".to_string()),
+            },
+        ];
+
+        let chunk1_offset = 900.0;
+        let mut all_words = chunk0_words;
+        for mut w in chunk1_words_raw {
+            w.start += chunk1_offset;
+            w.end += chunk1_offset;
+            all_words.push(w);
+        }
+
+        assert_eq!(all_words.len(), 6);
+        assert_eq!(all_words[2].text, "This");
+        assert!((all_words[2].start - 900.2).abs() < 1e-6);
+        assert!((all_words[2].end - 900.6).abs() < 1e-6);
+        assert!((all_words[5].end - 901.8).abs() < 1e-6);
+
+        let segments = build_segments(&all_words);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].text, "Welcome everyone.");
+        assert_eq!(segments[1].text, "This is chapter two.");
+        assert!((segments[1].start - 900.2).abs() < 1e-6);
     }
 }

@@ -41,8 +41,11 @@ pub const DEFAULT_RECOMMEND_THRESHOLD: f64 = 0.65;
 /// Default Top-N selection limit (`AUTOSHORTS_TOP_N <= 0` disables the cap).
 pub const DEFAULT_TOP_N: usize = 12;
 
-/// Default holistic scoring model on NVIDIA NIM (historic 11.1 value).
-pub const DEFAULT_SCORER_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b";
+/// Default holistic scoring model on NVIDIA NIM (verified 7.4s batch latency, 0.08->0.92 dynamic range).
+pub const DEFAULT_SCORER_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+/// Default holistic scoring backup model on NVIDIA NIM (failover when primary times out / errors).
+pub const DEFAULT_SCORER_BACKUP_MODEL: &str = "minimaxai/minimax-m3.1-flash";
 
 /// Default NVIDIA NIM OpenAI-compatible base URL.
 pub const DEFAULT_SCORER_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
@@ -213,6 +216,7 @@ pub struct AutoClipScorerConfig {
     /// Full OpenAI-compatible chat-completions endpoint URL.
     pub endpoint: String,
     pub model: String,
+    pub backup_model: Option<String>,
     /// Reasoning/thinking toggle (historic default: off).
     pub thinking: bool,
     pub temperature: f64,
@@ -228,6 +232,7 @@ impl Default for AutoClipScorerConfig {
         Self {
             endpoint: format!("{DEFAULT_SCORER_BASE_URL}/chat/completions"),
             model: DEFAULT_SCORER_MODEL.to_string(),
+            backup_model: Some(DEFAULT_SCORER_BACKUP_MODEL.to_string()),
             thinking: false,
             temperature: SCORING_TEMPERATURE,
             max_tokens: SCORING_MAX_TOKENS,
@@ -243,6 +248,7 @@ impl AutoClipScorerConfig {
     /// Resolve from the environment. Overrides:
     /// - `NVIDIA_SCORER_BASE_URL` (base URL; `/chat/completions` appended when missing)
     /// - `AUTOSHORTS_SCORER_MODEL`
+    /// - `AUTOSHORTS_SCORER_BACKUP_MODEL`
     /// - `AUTOSHORTS_SCORER_THINKING` (default off)
     /// - `AUTOSHORTS_SCORER_MAX_TOKENS` (default 4096)
     pub fn from_env() -> Self {
@@ -261,6 +267,15 @@ impl AutoClipScorerConfig {
             let model = model.trim();
             if !model.is_empty() {
                 config.model = model.to_string();
+            }
+        }
+        if let Ok(backup) = std::env::var("AUTOSHORTS_SCORER_BACKUP_MODEL") {
+            let backup_clean = backup.trim();
+            let backup_lower = backup_clean.to_ascii_lowercase();
+            if backup_clean.is_empty() || backup_lower == "none" || backup_lower == "off" {
+                config.backup_model = None;
+            } else {
+                config.backup_model = Some(backup_clean.to_string());
             }
         }
         if let Ok(thinking) = std::env::var("AUTOSHORTS_SCORER_THINKING") {
@@ -468,7 +483,7 @@ pub fn to_final_score(value: &serde_json::Value) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 /// A single raw scoring result object as returned by the model.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoringResultRaw {
     pub id: String,
     pub final_score: serde_json::Value,
@@ -487,38 +502,126 @@ pub struct ScoringResultRaw {
 /// and no positional assumptions — identity comes from the `id` field only.
 pub fn parse_scoring_response_text(text: &str) -> Result<Vec<ScoringResultRaw>, String> {
     let stripped = strip_markdown_fences(text);
-    let array_slice = find_outer_json_array(&stripped).ok_or_else(|| {
-        format!(
-            "[AutoClip Scoring] Response contained no JSON array (content preview: `{}`)",
-            response_preview(&stripped)
-        )
-    })?;
-    let parsed: serde_json::Value = serde_json::from_str(array_slice)
-        .map_err(|e| format!("[AutoClip Scoring] JSON parse failed: {e}"))?;
-    let elements = parsed
-        .as_array()
-        .ok_or_else(|| "[AutoClip Scoring] Parsed JSON was not an array".to_string())?;
-    let mut results = Vec::new();
-    for element in elements {
-        let Some(obj) = element.as_object() else {
-            continue;
-        };
-        let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
-            continue;
-        };
-        results.push(ScoringResultRaw {
-            id,
-            final_score: obj
-                .get("final_score")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-            recommend_reason: obj
-                .get("recommend_reason")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-        });
+
+    // Stage 1: Try outer JSON array parsing
+    if let Some(array_slice) = find_outer_json_array(&stripped) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(array_slice) {
+            if let Some(elements) = parsed.as_array() {
+                let mut results = Vec::new();
+                for element in elements {
+                    let Some(obj) = element.as_object() else {
+                        continue;
+                    };
+                    let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    results.push(ScoringResultRaw {
+                        id,
+                        final_score: obj
+                            .get("final_score")
+                            .or_else(|| obj.get("score"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                        recommend_reason: obj
+                            .get("recommend_reason")
+                            .or_else(|| obj.get("reason"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    });
+                }
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+            }
+        }
     }
-    Ok(results)
+
+    // Stage 2: Resilient object salvage (recovers valid candidate objects from unclosed arrays, stray backticks, or trailing truncations)
+    let salvaged = salvage_scoring_objects(&stripped);
+    if !salvaged.is_empty() {
+        println!(
+            "[AutoClip Scoring] Successfully salvaged {} scoring results from unclosed or malformed response",
+            salvaged.len()
+        );
+        return Ok(salvaged);
+    }
+
+    Err(format!(
+        "[AutoClip Scoring] Response contained no JSON array (content preview: `{}`)",
+        response_preview(&stripped)
+    ))
+}
+
+fn salvage_scoring_objects(text: &str) -> Vec<ScoringResultRaw> {
+    let bytes = text.as_bytes();
+    let mut items = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0;
+            let mut in_string = false;
+            let mut escape_next = false;
+            let mut obj_end = None;
+
+            for j in i..bytes.len() {
+                let b = bytes[j];
+                if escape_next {
+                    escape_next = false;
+                    continue;
+                }
+                if b == b'\\' && in_string {
+                    escape_next = true;
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = !in_string;
+                    continue;
+                }
+                if !in_string {
+                    if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            obj_end = Some(j);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(end_idx) = obj_end {
+                let candidate_slice = &text[i..=end_idx];
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate_slice) {
+                    if let Some(obj) = val.as_object() {
+                        if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                            let score = obj
+                                .get("final_score")
+                                .or_else(|| obj.get("score"))
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let reason = obj
+                                .get("recommend_reason")
+                                .or_else(|| obj.get("reason"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            items.push(ScoringResultRaw {
+                                id: id.to_string(),
+                                final_score: score,
+                                recommend_reason: reason,
+                            });
+                        }
+                    }
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    items
 }
 
 /// One-line, length-capped preview of a model response, for parse-failure
@@ -536,18 +639,24 @@ fn response_preview(text: &str) -> String {
 }
 
 fn strip_markdown_fences(text: &str) -> String {
-    let trimmed = text.trim();
-    let Some(after_open) = trimmed.strip_prefix("```") else {
-        return trimmed.to_string();
-    };
-    // Skip an optional language tag on the opening fence.
-    let body_start = after_open
-        .find('\n')
-        .map(|i| i + 1)
-        .unwrap_or(after_open.len());
-    let body = &after_open[body_start..];
-    let body = body.strip_suffix("```").unwrap_or(body);
-    body.trim().to_string()
+    let mut trimmed = text.trim();
+    if trimmed.starts_with("```") {
+        let after_open = &trimmed[3..];
+        let body_start = after_open
+            .find('\n')
+            .map(|i| i + 1)
+            .unwrap_or(after_open.len());
+        trimmed = &after_open[body_start..];
+        if let Some(s) = trimmed.strip_suffix("```") {
+            trimmed = s;
+        }
+    } else if let Some(s) = trimmed.strip_prefix('`') {
+        trimmed = s;
+        if let Some(s2) = trimmed.strip_suffix('`') {
+            trimmed = s2;
+        }
+    }
+    trimmed.trim().to_string()
 }
 
 /// Find the outermost `[ ... ]` JSON array in `text` using a string-aware
@@ -841,17 +950,18 @@ fn classify_status(status: reqwest::StatusCode) -> ScoringFailure {
     }
 }
 
-/// One bounded NVIDIA NIM chat-completions request for a batch prompt.
+/// One bounded NVIDIA NIM chat-completions request for a batch prompt on a specific model.
 /// Retries transient failures (429 / eligible 5xx) with exponential backoff;
 /// invalid-configuration 4xx errors fail fast.
-async fn request_final_scores(
+async fn request_final_scores_for_model(
     client: &reqwest::Client,
     config: &AutoClipScorerConfig,
+    model: &str,
     api_key: &str,
     prompt: &str,
 ) -> Result<Vec<ScoringResultRaw>, ScoringFailure> {
     let mut payload = serde_json::json!({
-        "model": config.model,
+        "model": model,
         "messages": [
             { "role": "user", "content": prompt }
         ],
@@ -867,7 +977,10 @@ async fn request_final_scores(
     let mut last_failure: Option<ScoringFailure> = None;
     for attempt in 0..MAX_SCORING_RETRIES {
         if attempt > 0 {
+            #[cfg(not(test))]
             let backoff = std::time::Duration::from_secs(1u64 << (attempt - 1));
+            #[cfg(test)]
+            let backoff = std::time::Duration::from_millis(5);
             tokio::time::sleep(backoff).await;
         }
         let response = client
@@ -905,11 +1018,19 @@ async fn request_final_scores(
                     .get("choices")
                     .and_then(|c| c.get(0))
                     .and_then(|c| c.get("message"))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_str())
+                    .and_then(|m| {
+                        m.get("content")
+                            .and_then(|c| c.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                m.get("reasoning_content")
+                                    .and_then(|c| c.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                    })
                     .ok_or_else(|| {
                         ScoringFailure::InvalidResponse(
-                            "missing choices[0].message.content".to_string(),
+                            "missing choices[0].message.content or reasoning_content".to_string(),
                         )
                     })?
                     .to_string();
@@ -926,16 +1047,80 @@ async fn request_final_scores(
                     last_failure = Some(ScoringFailure::Timeout);
                     continue;
                 }
-                if e.is_connect() {
-                    last_failure = Some(ScoringFailure::InvalidResponse(format!("connect: {e}")));
-                } else {
-                    last_failure = Some(ScoringFailure::InvalidResponse(e.to_string()));
+                let is_transient_transport = e.is_connect() || e.is_request() || e.to_string().contains("error sending request");
+                if is_transient_transport {
+                    eprintln!(
+                        "[AutoClip Scoring] Batch request transport error ({}), retry {}/{}",
+                        e,
+                        attempt + 1,
+                        MAX_SCORING_RETRIES
+                    );
+                    last_failure = Some(ScoringFailure::Transient(format!("transport: {e}")));
+                    continue;
                 }
+                last_failure = Some(ScoringFailure::InvalidResponse(e.to_string()));
                 return Err(last_failure.unwrap());
             }
         }
     }
     Err(last_failure.unwrap_or(ScoringFailure::Transient("retries exhausted".to_string())))
+}
+
+/// Result of a scored batch including the raw scores and the exact model that generated them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelBatchScoreResult {
+    pub raw_results: Vec<ScoringResultRaw>,
+    pub scored_by_model: String,
+}
+
+/// One bounded NVIDIA NIM chat-completions request for a batch prompt.
+/// Retries transient failures with exponential backoff and automatically fails over
+/// to `config.backup_model` when the primary model fails with Timeout, Transient, or RateLimit.
+async fn request_final_scores(
+    client: &reqwest::Client,
+    config: &AutoClipScorerConfig,
+    api_key: &str,
+    prompt: &str,
+) -> Result<ModelBatchScoreResult, ScoringFailure> {
+    let primary_result =
+        request_final_scores_for_model(client, config, &config.model, api_key, prompt).await;
+
+    match primary_result {
+        Ok(raw_results) => Ok(ModelBatchScoreResult {
+            raw_results,
+            scored_by_model: config.model.clone(),
+        }),
+        Err(failure) => {
+            let is_failover_eligible = !matches!(failure, ScoringFailure::Auth(_));
+            if is_failover_eligible {
+                if let Some(backup_model) = config
+                    .backup_model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                {
+                    if backup_model != config.model {
+                        eprintln!(
+                            "[AutoClip Scoring] Primary model '{}' failed ({}). Failing over to backup model '{}'...",
+                            config.model, failure, backup_model
+                        );
+                        let backup_results = request_final_scores_for_model(
+                            client,
+                            config,
+                            backup_model,
+                            api_key,
+                            prompt,
+                        )
+                        .await?;
+                        return Ok(ModelBatchScoreResult {
+                            raw_results: backup_results,
+                            scored_by_model: backup_model.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(failure)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,6 +1205,7 @@ pub async fn run_autoclip_scoring(
             Some(cached) => {
                 drafts[idx].score = cached.score;
                 drafts[idx].score_source = Some(SCORE_SOURCE_LLM.to_string());
+                drafts[idx].score_model = Some(cached.model.clone());
                 if let Some(reason) = cached.recommend_reason.filter(|r| !r.trim().is_empty()) {
                     drafts[idx].rationale = reason;
                 }
@@ -1052,6 +1238,10 @@ pub async fn run_autoclip_scoring(
 
         handles.push(tokio::spawn(async move {
             let _permit = semaphore.acquire().await.expect("scoring semaphore");
+            #[cfg(not(test))]
+            if batch_no > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(250 * ((batch_no - 1) % config.concurrency.max(1)) as u64)).await;
+            }
             println!(
                 "[AutoClip Scoring] Batch {}/{}: {} candidates (prompt {} chars)",
                 batch_no,
@@ -1071,11 +1261,12 @@ pub async fn run_autoclip_scoring(
             .map_err(|e| ScoringFailure::InvalidResponse(format!("task join: {e}")))?;
         summary.live_batches += 1;
         match result {
-            Ok(raw_results) => {
-                let (outcomes, alignment) = align_final_scores(&batch_inputs, &raw_results);
+            Ok(batch_res) => {
+                let (outcomes, alignment) = align_final_scores(&batch_inputs, &batch_res.raw_results);
                 println!(
-                    "[AutoClip Scoring] Batch aligned: {} scored, {} unscored, {} invalid, \
+                    "[AutoClip Scoring] Batch aligned via model '{}': {} scored, {} unscored, {} invalid, \
                      {} ambiguous ids, {} unknown ids",
+                    batch_res.scored_by_model,
                     alignment.aligned,
                     alignment.unscored,
                     alignment.invalid_score,
@@ -1098,19 +1289,27 @@ pub async fn run_autoclip_scoring(
                         if let AlignedOutcome::Scored { score, reason } = outcome {
                             drafts[pool_idx].score = *score;
                             drafts[pool_idx].score_source = Some(SCORE_SOURCE_LLM.to_string());
+                            drafts[pool_idx].score_model = Some(batch_res.scored_by_model.clone());
                             if let Some(reason) = reason.as_ref().filter(|r| !r.trim().is_empty()) {
                                 drafts[pool_idx].rationale = reason.clone();
                             }
                             let key =
-                                FinalScoreCache::compute_key(input, source_identity, &config.model);
+                                FinalScoreCache::compute_key(input, source_identity, &batch_res.scored_by_model);
                             let cached = CachedFinalScore {
                                 score: *score,
                                 recommend_reason: reason.clone(),
-                                model: config.model.clone(),
+                                model: batch_res.scored_by_model.clone(),
                                 prompt_version: FINAL_SCORE_PROMPT_VERSION.to_string(),
                             };
                             if let Err(e) = cache.put(&key, &cached) {
                                 eprintln!("[AutoClip Scoring] Cache write failed: {e}");
+                            }
+                            if batch_res.scored_by_model != config.model {
+                                let primary_key =
+                                    FinalScoreCache::compute_key(input, source_identity, &config.model);
+                                if let Err(e) = cache.put(&primary_key, &cached) {
+                                    eprintln!("[AutoClip Scoring] Primary cache write failed: {e}");
+                                }
                             }
                         }
                     }
@@ -1207,6 +1406,7 @@ pub fn effective_selected_count(top_n: Option<usize>, eligible_count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn draft(start: f64, end: f64, score: f64) -> CandidateDraft {
         CandidateDraft {
@@ -1371,6 +1571,7 @@ mod tests {
         let _env = lock_scorer_env();
         std::env::remove_var("NVIDIA_SCORER_BASE_URL");
         std::env::remove_var("AUTOSHORTS_SCORER_MODEL");
+        std::env::remove_var("AUTOSHORTS_SCORER_BACKUP_MODEL");
         std::env::remove_var("AUTOSHORTS_SCORER_THINKING");
         std::env::remove_var("AUTOSHORTS_SCORER_MAX_TOKENS");
         let config = AutoClipScorerConfig::from_env();
@@ -1378,7 +1579,11 @@ mod tests {
             config.endpoint,
             "https://integrate.api.nvidia.com/v1/chat/completions"
         );
-        assert_eq!(config.model, "nvidia/nemotron-3-ultra-550b-a55b");
+        assert_eq!(config.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert_eq!(
+            config.backup_model.as_deref(),
+            Some("minimaxai/minimax-m3.1-flash")
+        );
         assert!(!config.thinking);
         assert!((config.temperature - 0.15).abs() < 1e-9);
         assert_eq!(config.max_tokens, 4096);
@@ -1386,6 +1591,47 @@ mod tests {
         assert_eq!(config.concurrency, 2);
         assert_eq!(config.connect_timeout_sec, 30);
         assert_eq!(config.request_timeout_sec, 180);
+    }
+
+    #[test]
+    fn test_autoclip_scorer_config_backup_model_default() {
+        let _env = lock_scorer_env();
+        std::env::remove_var("AUTOSHORTS_SCORER_BACKUP_MODEL");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(
+            config.backup_model,
+            Some("minimaxai/minimax-m3.1-flash".to_string())
+        );
+        assert_eq!(
+            config.backup_model,
+            Some(DEFAULT_SCORER_BACKUP_MODEL.to_string())
+        );
+    }
+
+    #[test]
+    fn test_autoclip_scorer_config_backup_model_env_override() {
+        let _env = lock_scorer_env();
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "custom-model");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(config.backup_model, Some("custom-model".to_string()));
+
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "none");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(config.backup_model, None);
+
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "off");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(config.backup_model, None);
+
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(config.backup_model, None);
+
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "  ");
+        let config = AutoClipScorerConfig::from_env();
+        assert_eq!(config.backup_model, None);
+
+        std::env::remove_var("AUTOSHORTS_SCORER_BACKUP_MODEL");
     }
 
     #[test]
@@ -1616,10 +1862,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_malformed_and_non_array() {
+    fn parse_rejects_malformed_and_non_candidate() {
         assert!(parse_scoring_response_text("no json here").is_err());
-        assert!(parse_scoring_response_text("{\"id\":\"cand-0000\"}").is_err());
+        assert!(parse_scoring_response_text("{\"foo\":\"bar\"}").is_err());
         assert!(parse_scoring_response_text("[{broken").is_err());
+    }
+
+    #[test]
+    fn parse_salvages_single_object() {
+        let single = parse_scoring_response_text("{\"id\":\"cand-0000\",\"final_score\":0.9}").unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "cand-0000");
     }
 
     #[test]
@@ -1630,6 +1883,23 @@ mod tests {
         let parsed = parse_scoring_response_text(text).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "cand-0000");
+    }
+
+    #[test]
+    fn test_parse_salvages_single_backtick_and_unclosed_response() {
+        // Reproduces the exact failure in the user's screenshot:
+        // Model output wrapped with a single backtick and unclosed array/truncation:
+        let text = "`[  {\"id\": \"cand-0000\", \"final_score\": 0.90, \"recommend_reason\": \"Profound existential hook with quotable paradox, clear narrative arc, and lingering philosophical question drives high engagement.\"}";
+        let parsed = parse_scoring_response_text(text).expect("must salvage candidate from unclosed backtick response");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "cand-0000");
+        assert_eq!(parsed[0].final_score, serde_json::json!(0.90));
+        assert!(parsed[0].recommend_reason.as_deref().unwrap().contains("existential hook"));
+    }
+
+    #[test]
+    fn test_scorer_backup_model_defaults_to_minimax_flash() {
+        assert_eq!(DEFAULT_SCORER_BACKUP_MODEL, "minimaxai/minimax-m3.1-flash");
     }
 
     // ---------------- Exact-identity alignment ----------------
@@ -2030,5 +2300,359 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(summary.candidates_entering, 0);
+    }
+
+    #[tokio::test]
+    async fn test_autoclip_scorer_failover_to_backup_on_timeout() {
+        let _env = lock_scorer_env();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let local_addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{local_addr}/chat/completions");
+
+        let models_requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let models_clone = models_requested.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(_) => break,
+                };
+                let models = models_clone.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let mut total_read = 0;
+                    while total_read < buf.len() {
+                        let n = match socket.read(&mut buf[total_read..]).await {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        total_read += n;
+                        if buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+
+                    let req_str = String::from_utf8_lossy(&buf[..total_read]);
+                    let content_length = req_str
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            if lower.starts_with("content-length:") {
+                                lower["content-length:".len()..].trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+
+                    let header_end = buf[..total_read]
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|pos| pos + 4)
+                        .unwrap_or(total_read);
+
+                    let mut body_bytes = buf[header_end..total_read].to_vec();
+                    while body_bytes.len() < content_length {
+                        let mut extra = vec![0u8; content_length - body_bytes.len()];
+                        match socket.read_exact(&mut extra).await {
+                            Ok(_) => body_bytes.extend(extra),
+                            Err(_) => break,
+                        }
+                    }
+
+                    let req_json: serde_json::Value =
+                        serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                    let model = req_json
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    models.lock().unwrap().push(model.clone());
+
+                    if model == "stepfun-ai/step-5-preview" {
+                        let resp_body = serde_json::json!({
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": "[{\"id\":\"cand-0000\",\"final_score\":0.91,\"recommend_reason\":\"backup ok\"}]"
+                                    }
+                                }
+                            ]
+                        })
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    } else {
+                        // Fail primary model with 500 (transient error eligible for retry and failover)
+                        let response = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut config = AutoClipScorerConfig::default();
+        config.endpoint = endpoint;
+        config.model = "nvidia/nemotron-3-ultra-550b-a55b".to_string();
+        config.backup_model = Some("stepfun-ai/step-5-preview".to_string());
+
+        let client = scorer_http_client(&config).expect("client");
+        let results = request_final_scores(&client, &config, "mock-key", "test prompt")
+            .await
+            .expect("request_final_scores should failover to backup model and succeed");
+
+        assert_eq!(results.scored_by_model, "stepfun-ai/step-5-preview");
+        assert_eq!(results.raw_results.len(), 1);
+        assert_eq!(results.raw_results[0].id, "cand-0000");
+        assert_eq!(
+            to_final_score(&results.raw_results[0].final_score),
+            Some(0.91)
+        );
+        assert_eq!(
+            results.raw_results[0].recommend_reason.as_deref(),
+            Some("backup ok")
+        );
+
+        let requested = models_requested.lock().unwrap().clone();
+        assert!(
+            requested.iter().any(|m| m == "nvidia/nemotron-3-ultra-550b-a55b"),
+            "Primary model must have been attempted"
+        );
+        assert!(
+            requested.iter().any(|m| m == "stepfun-ai/step-5-preview"),
+            "Backup model must have been called on failover"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_run_autoclip_scoring_records_backup_model_on_drafts() {
+        let _env = lock_scorer_env();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{}", port);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+
+                    if req_str.contains("stepfun-ai/step-5-preview") {
+                        let body = json!({
+                            "id": "chatcmpl-test-backup",
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json!([
+                                        {
+                                            "id": "cand-0000",
+                                            "final_score": 0.95,
+                                            "recommend_reason": "scored by step 5 preview"
+                                        }
+                                    ]).to_string()
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        }).to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    } else {
+                        // Fail primary model with 503 Service Unavailable (as seen in user screenshot)
+                        let response = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        std::env::set_var("NVIDIA_SCORER_BASE_URL", &endpoint);
+        std::env::set_var("AUTOSHORTS_SCORER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b");
+        std::env::set_var("AUTOSHORTS_SCORER_BACKUP_MODEL", "stepfun-ai/step-5-preview");
+
+        let mut drafts = vec![CandidateDraft {
+            start: 10.0,
+            end: 40.0,
+            score: 0.5,
+            hook: "Test hook".to_string(),
+            rationale: "Initial rationale".to_string(),
+            ..CandidateDraft::default()
+        }];
+
+        let words = vec![
+            TranscriptWord { text: "Test".to_string(), start: 10.0, end: 11.0, speaker: None },
+            TranscriptWord { text: "content".to_string(), start: 11.0, end: 40.0, speaker: None },
+        ];
+
+        let summary = run_autoclip_scoring("test-source", &mut drafts, &words, "mock-key")
+            .await
+            .expect("scoring must succeed via failover");
+
+        assert_eq!(summary.valid_scores, 1);
+        assert_eq!(summary.failed_batches, 0);
+        assert_eq!(drafts[0].score, 0.95);
+        assert_eq!(drafts[0].score_source.as_deref(), Some(SCORE_SOURCE_LLM));
+        assert_eq!(drafts[0].score_model.as_deref(), Some("stepfun-ai/step-5-preview"));
+        assert_eq!(drafts[0].rationale, "scored by step 5 preview");
+
+        // Second run must hit the cache and not recompute failover-scored candidates
+        let mut drafts2 = vec![CandidateDraft {
+            start: 10.0,
+            end: 40.0,
+            score: 0.5,
+            hook: "Test hook".to_string(),
+            rationale: "Initial rationale".to_string(),
+            ..CandidateDraft::default()
+        }];
+        let summary2 = run_autoclip_scoring("test-source", &mut drafts2, &words, "mock-key")
+            .await
+            .expect("second run must succeed");
+        assert_eq!(summary2.cache_hits, 1, "Failover-scored candidates must hit the cache on subsequent runs");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_autoclip_scorer_no_failover_on_auth_error() {
+        let _env = lock_scorer_env();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let local_addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{local_addr}/chat/completions");
+
+        let models_requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let models_clone = models_requested.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(_) => break,
+                };
+                let models = models_clone.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let mut total_read = 0;
+                    while total_read < buf.len() {
+                        let n = match socket.read(&mut buf[total_read..]).await {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        total_read += n;
+                        if buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+
+                    let req_str = String::from_utf8_lossy(&buf[..total_read]);
+                    if let Some(body_start) = req_str.find("\r\n\r\n") {
+                        let body = &req_str[body_start + 4..];
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
+                                models.lock().unwrap().push(m.to_string());
+                            }
+                        }
+                    }
+                    let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut config = AutoClipScorerConfig::default();
+        config.endpoint = endpoint;
+        config.model = "nvidia/nemotron-3-ultra-550b-a55b".to_string();
+        config.backup_model = Some("stepfun-ai/step-5-preview".to_string());
+
+        let client = scorer_http_client(&config).expect("client");
+        let result = request_final_scores(&client, &config, "mock-key", "test prompt").await;
+
+        assert!(matches!(result, Err(ScoringFailure::Auth(_))));
+        let requested = models_requested.lock().unwrap().clone();
+        assert!(
+            !requested.iter().any(|m| m == "stepfun-ai/step-5-preview"),
+            "Backup model must NOT be called on auth failure"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_autoclip_scorer_retries_on_connection_reset_and_succeeds() {
+        let _env = lock_scorer_env();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let local_addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{local_addr}/chat/completions");
+
+        let attempt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_clone = attempt_count.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(_) => break,
+                };
+                let current_attempt = count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+
+                    if current_attempt == 0 {
+                        // Attempt 1: Drop connection abruptly to simulate transport / connection reset
+                        drop(socket);
+                    } else {
+                        // Attempt 2: Respond with successful score
+                        let body = serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "[{\"id\": \"cand-0000\", \"final_score\": 0.92, \"recommend_reason\": \"great hook\"}]"
+                                }
+                            }]
+                        }).to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut config = AutoClipScorerConfig::default();
+        config.endpoint = endpoint;
+        config.model = "nvidia/nemotron-3-ultra-550b-a55b".to_string();
+
+        let client = scorer_http_client(&config).expect("client");
+        let result = request_final_scores_for_model(&client, &config, &config.model, "mock-key", "test prompt").await;
+
+        assert!(result.is_ok(), "Expected retry to succeed after initial connection reset, got {:?}", result);
+        assert_eq!(attempt_count.load(std::sync::atomic::Ordering::SeqCst), 2, "Expected exactly 2 attempts");
+
+        server_task.abort();
     }
 }

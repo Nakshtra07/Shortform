@@ -415,10 +415,10 @@ pub fn resolve_language_display_name(lang_code: Option<&str>, format_note: Optio
         if note_lower.contains("dub") || note_lower.contains("translation") || note_lower.contains("auto") {
             format!("{} [Dubbed]", base_name)
         } else {
-            format!("{} [Dubbed]", base_name)
+            base_name.to_string()
         }
     } else {
-        format!("{} [Dubbed]", base_name)
+        base_name.to_string()
     }
 }
 
@@ -2236,6 +2236,21 @@ mod tests {
         assert!(selector.contains("bestaudio[format_note*=original]"));
     }
 
+
+    #[test]
+    fn test_resolve_language_display_name_non_dubbed_note_not_marked_dubbed() {
+        // Track without dub note and is_original=false should NOT be marked [Dubbed]
+        let name_medium = resolve_language_display_name(Some("en"), Some("medium"), false);
+        assert_eq!(name_medium, "English");
+
+        // Track with dub note should be marked [Dubbed]
+        let name_dub = resolve_language_display_name(Some("es"), Some("Spanish dub"), false);
+        assert_eq!(name_dub, "Spanish [Dubbed]");
+
+        // Track with original should be marked [Original]
+        let name_orig = resolve_language_display_name(Some("en"), Some("medium"), true);
+        assert_eq!(name_orig, "English [Original]");
+    }
     #[test]
     fn test_build_probe_args_prefers_hardware_codecs() {
         let args = build_probe_args("https://www.youtube.com/watch?v=MNCHAAupzBo", &YoutubeAuthMode::None);

@@ -266,6 +266,8 @@ pub fn score_gaps<P: AsRef<Path>>(
     // 8. Invoke sidecar
     let python = crate::media::find_python_cmd();
     let mut cmd = std::process::Command::new(&python);
+    cmd.arg("-B");
+    crate::media::configure_python_command(&mut cmd);
     cmd.arg(&script_path)
         .arg(source_ref)
         .arg(format!("{:.1}", start_sec * 1000.0))

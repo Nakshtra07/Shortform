@@ -30,6 +30,7 @@ an explicit --stub flag (and is marked as such in diagnostics).
 """
 
 import sys
+sys.dont_write_bytecode = True
 import os
 import json
 import argparse

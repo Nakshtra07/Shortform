@@ -6,6 +6,7 @@
 方案见 docs/QUALITY_AND_PUBLISH_PLAN.md 线 2。
 """
 from __future__ import annotations
+import os
 
 import json
 import logging
@@ -215,16 +216,15 @@ def subtitle_line_limit(w: int, h: int, subtitle_style: str = 'clean') -> int:
     style = SUBTITLE_STYLES.get(subtitle_style, SUBTITLE_STYLES['clean'])
     size = float(re.search(r'Fontsize=([0-9.]+)', style).group(1))
     if h > w:
-        size = round(size * 0.47, 1)
+        size = round(size * 0.72, 1)
     return max(1, min(15 if h >= w else 24, int(w / h * 288 * 0.86 / size)))
 
 
-def portrait_subtitle_style(style: str, factor: float = 0.47) -> str:
+def portrait_subtitle_style(style: str, factor: float = 0.72) -> str:
     """Scale a force_style for 9:16 output.
 
-    libass lays SRT out on a 288 px-high virtual canvas, so the same Fontsize is ~1.8× larger on
-    a 1920 px-high portrait frame than on 1080 px landscape (Fontsize 20 ≈ 133 px, five lines per
-    sentence). Scale size, outline, shadow and margin so portrait captions match landscape.
+    libass lays SRT out on a 288 px-high virtual canvas. Scale size, outline,
+    shadow and margin so portrait captions are legible and properly proportioned.
     """
     def scale(match):
         return f"{match.group(1)}={float(match.group(2)) * factor:.1f}"
@@ -240,11 +240,12 @@ def _build_filter(req: ExportRequest, spec: Dict[str, Any], srt_path: Optional[P
         style = SUBTITLE_STYLES.get(subtitle_style, SUBTITLE_STYLES["clean"])
         if spec.get("w") and spec.get("h") and spec["h"] > spec["w"]:
             style = portrait_subtitle_style(style)
+        fonts_dir = Path(__file__).resolve().parent / "assets" / "fonts"
+        fontsdir_arg = f":fontsdir='{_escape_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
         if font:
-            # FontName 给 libass；mac 上 PingFang SC 通常能解析
-            style = "FontName=PingFang SC," + style
+            style = "FontName=Noto Sans SC Thin," + style
         nxt = "sub"
-        parts.append(f"[{last}]subtitles='{_escape_filter_path(srt_path)}':force_style='{style}'[{nxt}]")
+        parts.append(f"[{last}]subtitles='{_escape_filter_path(srt_path)}'{fontsdir_arg}:force_style='{style}'[{nxt}]")
         last = nxt
     if title_path is not None and font is not None:
         nxt = "out"
@@ -259,6 +260,50 @@ def _build_filter(req: ExportRequest, spec: Dict[str, Any], srt_path: Optional[P
     # 最后一条没有输出标签时 ffmpeg 也能用，但我们都打了标签：把最后标签接到默认输出
     # filter_complex 最后一个 [tag] 需要 map
     return ";".join(parts), last
+
+
+def resolve_outro_path(width: int = 0, height: int = 0) -> Optional[Path]:
+    custom = os.getenv("AUTOCLIP_OUTRO_PATH")
+    if custom and Path(custom).is_file():
+        return Path(custom)
+    asset_outro = Path(__file__).resolve().parent / "assets" / "outro" / f"outro_{width}x{height}.mp4"
+    if asset_outro.is_file():
+        return asset_outro
+    generic_outro = Path(__file__).resolve().parent / "assets" / "outro.mp4"
+    if generic_outro.is_file():
+        return generic_outro
+    return None
+
+
+def append_outro(src: Path | str, dst: Path | str, *, width: int = 0, height: int = 0, enabled: bool = False) -> bool:
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if not enabled:
+        if src_p.resolve() != dst_p.resolve():
+            shutil.copy2(str(src_p), str(dst_p))
+        return False
+
+    outro_path = resolve_outro_path(width, height)
+    if not outro_path:
+        if src_p.resolve() != dst_p.resolve():
+            shutil.copy2(str(src_p), str(dst_p))
+        return False
+
+    try:
+        ffmpeg = get_ffmpeg_path()
+        tmp_concat = dst_p.parent / f"concat_{dst_p.stem}.txt"
+        tmp_concat.write_text(f"file '{src_p.resolve().as_posix()}'\nfile '{outro_path.resolve().as_posix()}'\n", encoding="utf-8")
+        cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(tmp_concat), "-c", "copy", str(dst_p)]
+        proc = subprocess.run(cmd, capture_output=True, timeout=60)
+        tmp_concat.unlink(missing_ok=True)
+        if proc.returncode == 0 and dst_p.exists() and dst_p.stat().st_size > 0:
+            return True
+    except Exception as e:
+        logger.warning("Failed to concatenate outro: %s", e)
+
+    if src_p.resolve() != dst_p.resolve():
+        shutil.copy2(str(src_p), str(dst_p))
+    return False
 
 
 def export_clip(req: ExportRequest) -> Dict[str, Any]:
@@ -303,7 +348,8 @@ def export_clip(req: ExportRequest) -> Dict[str, Any]:
         slug += f"_{req.layout}"
     if req.subtitles and not studio:
         slug += '_captions-v2'
-    if req.brand_outro:
+    has_outro = bool(req.brand_outro and resolve_outro_path(spec.get('w', 0), spec.get('h', 0)))
+    if has_outro:
         slug += "_autoclip-outro-v1"
     out_path = out_dir / f"{slug}.mp4"
     meta_path = out_dir / f"{slug}.json"
@@ -359,9 +405,10 @@ def export_clip(req: ExportRequest) -> Dict[str, Any]:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", **priority)
         if proc.returncode != 0 or not temp_output.exists() or temp_output.stat().st_size == 0:
             raise RuntimeError((proc.stderr or proc.stdout or "ffmpeg 失败")[-800:])
-        def append_outro(src, dst, **kw): shutil.copy2(str(src), str(dst)) if Path(src).resolve() != Path(dst).resolve() else None; return False
         info = _probe(temp_output)
-        append_outro(temp_output, out_path, width=int(info.get('width') or 0), height=int(info.get('height') or 0), enabled=req.brand_outro)
+        outro_applied = append_outro(temp_output, out_path, width=int(info.get('width') or 0), height=int(info.get('height') or 0), enabled=req.brand_outro)
+        if req.brand_outro and not outro_applied:
+            warnings.append("品牌片尾未能添加，已保留成片")
         if not out_path.exists() or out_path.stat().st_size == 0:
             raise RuntimeError('最终成片文件为空')
 
@@ -373,6 +420,7 @@ def export_clip(req: ExportRequest) -> Dict[str, Any]:
             "width": info.get("width"), "height": info.get("height"),
             "fps": info.get("fps"), "video_codec": info.get("video_codec"),
             "font": str(font) if font else None, "warnings": warnings,
+            "outro_applied": outro_applied,
         }
         meta_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result

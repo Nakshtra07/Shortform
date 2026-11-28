@@ -552,7 +552,45 @@ pub fn extract_audio(source_path: &str, project_dir: &Path) -> Result<PathBuf> {
     // under the same budget.
     let budget = audio_extraction_timeout_for(source_path);
 
-    // 1. Try voice-optimized MP3 (64k mono 16kHz) for ultra-fast, lightweight upload
+    // 1. Try voice-optimized Opus (24k mono 16kHz voip) — Deepgram's officially recommended format
+    // Slashes upload payload by ~65% compared to 64k MP3 (broadcast voice quality at ~10MB/hr)
+    let opus_path = project_dir.join("transcription_audio.opus");
+    let mut opus_cmd = Command::new(&ffmpeg_bin);
+    opus_cmd.args([
+        "-y",
+        "-i",
+        source_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "24k",
+        "-application",
+        "voip",
+        "-vbr",
+        "on",
+    ])
+    .arg(&opus_path);
+    let opus_output =
+        crate::proc_guard::run_bounded(&mut opus_cmd, budget, "extract_audio/opus").ok();
+
+    if let Some(out) = opus_output {
+        if out.success && opus_path.exists() {
+            println!(
+                "[Audio Extraction] Extracted voice-optimized Opus audio: {} ({} bytes) in {:.1}s",
+                opus_path.display(),
+                std::fs::metadata(&opus_path).map(|m| m.len()).unwrap_or(0),
+                out.elapsed.as_secs_f64()
+            );
+            return Ok(opus_path);
+        }
+    }
+
+    // 2. Fallback: voice-optimized MP3 (32k mono 16kHz) for lightweight upload
     let mp3_path = project_dir.join("transcription_audio.mp3");
     let mut mp3_cmd = Command::new(&ffmpeg_bin);
     mp3_cmd.args([
@@ -567,7 +605,7 @@ pub fn extract_audio(source_path: &str, project_dir: &Path) -> Result<PathBuf> {
         "-c:a",
         "libmp3lame",
         "-b:a",
-        "64k",
+        "32k",
     ])
     .arg(&mp3_path);
     let mp3_output =
@@ -889,6 +927,10 @@ pub fn find_python_cmd() -> String {
     "python".to_string()
 }
 
+pub fn configure_python_command(cmd: &mut Command) {
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+}
+
 pub fn find_multimodal_analyzer_script() -> Option<PathBuf> {
     let script_name = "multimodal_hook_analyzer.py";
 
@@ -1028,6 +1070,8 @@ pub fn analyze_multimodal_hook_signals(
     }
 
     let mut cmd = Command::new(python_cmd);
+    cmd.arg("-B");
+    configure_python_command(&mut cmd);
     cmd.arg(&script_path)
         .arg("--source")
         .arg(source_path)
@@ -1849,6 +1893,8 @@ pub fn detect_speaker_crop_params_with_intel(
             });
 
             let mut cmd = Command::new(&python_cmd);
+            cmd.arg("-B");
+            configure_python_command(&mut cmd);
             cmd.arg(&script_path)
                 .arg(source_path)
                 .arg(start_ms.to_string())
@@ -2524,6 +2570,143 @@ pub fn build_layout_filtergraph(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoEncoderTier {
+    Nvenc,
+    MediaFoundation,
+    Libx264,
+}
+
+impl VideoEncoderTier {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc (NVIDIA NVENC GPU)",
+            Self::MediaFoundation => "h264_mf (Windows MediaFoundation GPU)",
+            Self::Libx264 => "libx264 (CPU Software Fallback)",
+        }
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::MediaFoundation => "h264_mf",
+            Self::Libx264 => "libx264",
+        }
+    }
+
+    pub fn encoder_args(&self) -> Vec<&'static str> {
+        match self {
+            Self::Nvenc => vec![
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                "19",
+                "-b:v",
+                "0",
+            ],
+            Self::MediaFoundation => vec![
+                "-c:v",
+                "h264_mf",
+                "-b:v",
+                "4500k",
+            ],
+            Self::Libx264 => vec![
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "16",
+            ],
+        }
+    }
+
+    pub fn common_color_args() -> &'static [&'static str] {
+        &[
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+faststart",
+        ]
+    }
+}
+
+static SELECTED_ENCODER_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn detect_best_video_encoder() -> VideoEncoderTier {
+    let cached = SELECTED_ENCODER_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    match cached {
+        1 => return VideoEncoderTier::Nvenc,
+        2 => return VideoEncoderTier::MediaFoundation,
+        3 => return VideoEncoderTier::Libx264,
+        _ => {}
+    }
+
+    if let Ok(val) = std::env::var("AUTOSHORTS_VIDEO_ENCODER") {
+        let v = val.trim().to_lowercase();
+        if v == "nvenc" || v == "h264_nvenc" {
+            SELECTED_ENCODER_INDEX.store(1, std::sync::atomic::Ordering::Relaxed);
+            return VideoEncoderTier::Nvenc;
+        } else if v == "mf" || v == "h264_mf" || v == "mediafoundation" {
+            SELECTED_ENCODER_INDEX.store(2, std::sync::atomic::Ordering::Relaxed);
+            return VideoEncoderTier::MediaFoundation;
+        } else if v == "cpu" || v == "libx264" || v == "x264" {
+            SELECTED_ENCODER_INDEX.store(3, std::sync::atomic::Ordering::Relaxed);
+            return VideoEncoderTier::Libx264;
+        }
+    }
+
+    // Probe Tier 1: Nvenc
+    if probe_encoder_tier(VideoEncoderTier::Nvenc) {
+        println!("[VideoEncoder] Detected and activated Tier 1: {}", VideoEncoderTier::Nvenc.name());
+        SELECTED_ENCODER_INDEX.store(1, std::sync::atomic::Ordering::Relaxed);
+        return VideoEncoderTier::Nvenc;
+    }
+
+    // Probe Tier 2: MediaFoundation (Windows only)
+    #[cfg(target_os = "windows")]
+    if probe_encoder_tier(VideoEncoderTier::MediaFoundation) {
+        println!("[VideoEncoder] Detected and activated Tier 2: {}", VideoEncoderTier::MediaFoundation.name());
+        SELECTED_ENCODER_INDEX.store(2, std::sync::atomic::Ordering::Relaxed);
+        return VideoEncoderTier::MediaFoundation;
+    }
+
+    // Tier 3: CPU Fallback
+    println!("[VideoEncoder] Activated Tier 3: {}", VideoEncoderTier::Libx264.name());
+    SELECTED_ENCODER_INDEX.store(3, std::sync::atomic::Ordering::Relaxed);
+    VideoEncoderTier::Libx264
+}
+
+fn probe_encoder_tier(tier: VideoEncoderTier) -> bool {
+    let mut probe_cmd = Command::new("ffmpeg");
+    probe_cmd.args(["-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04"]);
+    for arg in tier.encoder_args() {
+        probe_cmd.arg(arg);
+    }
+    probe_cmd.args(["-f", "null", "-"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        probe_cmd.creation_flags(0x08000000);
+    }
+    match probe_cmd.output() {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_flat_clip(
     source_path: &str,
@@ -2646,26 +2829,14 @@ pub fn render_flat_clip(
             }
         }
 
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "16",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-            "-movflags",
-            "+faststart",
-        ]);
+        let encoder = detect_best_video_encoder();
+        println!("[FFmpeg Render] Using video encoder: {}", encoder.name());
+        for arg in encoder.encoder_args() {
+            cmd.arg(arg);
+        }
+        for arg in VideoEncoderTier::common_color_args() {
+            cmd.arg(arg);
+        }
     } else {
         cmd.arg("-vn");
         if let Some(chain) = audio_chain {
@@ -2795,6 +2966,8 @@ pub fn render_autoclip_clip(
         .with_context(|| format!("Failed to write autoclip payload to {}", temp_payload_path.display()))?;
 
     let mut cmd = Command::new(&python_cmd);
+    cmd.arg("-B");
+    configure_python_command(&mut cmd);
     cmd.arg(&script_path)
         .arg("--payload")
         .arg(&temp_payload_path);
@@ -2810,20 +2983,32 @@ pub fn render_autoclip_clip(
         cmd.env("AUTOCLIP_DATA_DIR", &autoclip_data);
     }
 
-    let output_res = cmd.output();
+    // Clean up temporary payload file automatically on scope exit
+    struct TempPayloadGuard(PathBuf);
+    impl Drop for TempPayloadGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _temp_guard = TempPayloadGuard(temp_payload_path.clone());
 
-    // Clean up temporary payload file immediately after invocation
-    let _ = std::fs::remove_file(&temp_payload_path);
+    let render_timeout = std::time::Duration::from_secs(600);
+    let output_res = crate::proc_guard::run_bounded(&mut cmd, render_timeout, "Render/autoclip");
 
     let output = match output_res {
-        Ok(out) => out,
+        Ok(out) => {
+            if out.timed_out {
+                return Err(anyhow::anyhow!("AutoClip Studio render timed out after 600s"));
+            }
+            out
+        }
         Err(e) => {
             return Err(anyhow::anyhow!("AutoClip Studio render failed: could not execute Python process: {}", e));
         }
     };
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let stdout_str = output.stdout;
+    let stderr_str = output.stderr;
 
     let res_json: Value = if let Ok(v) = serde_json::from_str(stdout_str.trim()) {
         v
@@ -2835,12 +3020,12 @@ pub fn render_autoclip_clip(
     } else {
         serde_json::json!({
             "status": "error",
-            "error": format!("No JSON output from adapter (exit code: {:?}, stdout: {}, stderr: {})", output.status.code(), stdout_str, stderr_str)
+            "error": format!("No JSON output from adapter (exit code: {:?}, stdout: {}, stderr: {})", output.code, stdout_str, stderr_str)
         })
     };
 
     let status = res_json.get("status").and_then(|v| v.as_str()).unwrap_or("error");
-    if status == "success" && output.status.success() {
+    if status == "success" && output.success {
         let out_file = res_json.get("output_path")
             .and_then(|v| v.as_str())
             .map(PathBuf::from)
@@ -3903,5 +4088,93 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_video_encoder_tier_cli_args() {
+        let nvenc = VideoEncoderTier::Nvenc;
+        let mf = VideoEncoderTier::MediaFoundation;
+        let x264 = VideoEncoderTier::Libx264;
+
+        assert_eq!(nvenc.codec_name(), "h264_nvenc");
+        assert_eq!(mf.codec_name(), "h264_mf");
+        assert_eq!(x264.codec_name(), "libx264");
+
+        let nvenc_args = nvenc.encoder_args();
+        assert!(nvenc_args.contains(&"-c:v"));
+        assert!(nvenc_args.contains(&"h264_nvenc"));
+
+        let mf_args = mf.encoder_args();
+        assert!(mf_args.contains(&"-c:v"));
+        assert!(mf_args.contains(&"h264_mf"));
+
+        let x264_args = x264.encoder_args();
+        assert!(x264_args.contains(&"-c:v"));
+        assert!(x264_args.contains(&"libx264"));
+    }
+
+    #[test]
+    fn test_autoclip_render_temp_payload_guard_cleans_up() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join(format!("test_payload_guard_{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&test_file, b"{}").unwrap();
+        assert!(test_file.exists());
+        {
+            struct TempPayloadGuard(PathBuf);
+            impl Drop for TempPayloadGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let _guard = TempPayloadGuard(test_file.clone());
+        }
+        assert!(!test_file.exists(), "Temp payload file must be deleted when guard drops");
+    }
+
+    #[test]
+    fn test_video_encoder_detection_and_fallback() {
+        let detected = detect_best_video_encoder();
+        // On Windows with this system, either MediaFoundation or Nvenc or Libx264 is returned
+        println!("Detected video encoder: {:?}", detected);
+        let args = detected.encoder_args();
+        assert!(!args.is_empty());
+    }
+
+    #[test]
+    fn test_render_flat_clip_small_video_hardware_acceleration() {
+        let source_path = "D:\\College\\Autoshorts 11.0\\clip-01_flat.mp4";
+        if !std::path::Path::new(source_path).exists() {
+            println!("Skipping test: source video not found");
+            return;
+        }
+
+        let out_dir = std::env::temp_dir().join("autoshorts_gpu_test");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join(format!("small_gpu_test_{}.mp4", uuid::Uuid::new_v4()));
+
+        let started = std::time::Instant::now();
+        let result = render_flat_clip(
+            source_path,
+            0.0,
+            5.0,
+            &out_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert!(result.is_ok(), "render_flat_clip failed: {:?}", result.err());
+        let elapsed = started.elapsed().as_secs_f64();
+        println!("[GPU Render Test] 5.0s clip render completed in {:.2}s", elapsed);
+
+        assert!(out_path.exists());
+        let meta = std::fs::metadata(&out_path).unwrap();
+        assert!(meta.len() > 10_000, "Output file too small: {} bytes", meta.len());
+        println!("[GPU Render Test] Rendered file size: {} bytes", meta.len());
+
+        let _ = std::fs::remove_file(&out_path);
+    }
 }
+
 

@@ -263,21 +263,15 @@ impl VlmScoringEngine {
         Ok(())
     }
 
-    /// Runtime enable check: structural config AND environment kill-switch.
+    /// Runtime enable check: structural config AND environment opt-in.
     ///
-    /// `AUTOSHORTS_VLM_SCORING` defaults to OFF (opt-in). When the env var is
-    /// absent the config flag decides; when present it is authoritative.
+    /// `AUTOSHORTS_VLM_SCORING` defaults to OFF (opt-in). Both the structural
+    /// config flag AND the environment opt-in must be true.
     pub fn is_enabled(&self) -> bool {
         if !self.config.enabled {
             return false;
         }
-        match std::env::var("AUTOSHORTS_VLM_SCORING") {
-            Ok(v) => !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off"
-            ),
-            Err(_) => self.config.enabled,
-        }
+        vlm_scoring_enabled()
     }
 
     /// Score a batch of candidates using the OpenRouter VLM.
@@ -429,7 +423,10 @@ impl VlmScoringEngine {
         // RAII cleanup so an early return / spawn failure cannot leak temp files.
         let _cleanup = TempFiles(vec![candidate_tmp.clone(), words_tmp.clone()]);
 
-        let mut child = Command::new(&python)
+        let mut cmd = Command::new(&python);
+        cmd.arg("-B");
+        crate::media::configure_python_command(&mut cmd);
+        let mut child = cmd
             .arg(&script)
             .arg(source_path)
             .arg(start_ms.to_string())
@@ -703,6 +700,14 @@ mod tests {
     #[test]
     fn test_vlm_engine_env_flag_alone_controls_runtime() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Default (unset) must be disabled (opt-in)
+        std::env::remove_var("AUTOSHORTS_VLM_SCORING");
+        let engine_default = VlmScoringEngine::new(VlmScoringConfig::default()).unwrap();
+        assert!(
+            !engine_default.is_enabled(),
+            "env flag unset must default to disabled (opt-in)"
+        );
+
         // With the env flag ON, the engine must actually be enabled now
         // (previously impossible because of the double-disable).
         std::env::set_var("AUTOSHORTS_VLM_SCORING", "1");

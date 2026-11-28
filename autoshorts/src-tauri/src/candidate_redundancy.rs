@@ -315,7 +315,6 @@ impl RedundancyEngine {
 
         // Determine which candidates to keep/remove
         let mut remove_set = std::collections::HashSet::new();
-        let mut keep_set = std::collections::HashSet::new();
 
         // Process pairs: remove the lower-scored candidate (or first if equal)
         for pair in &redundant_pairs {
@@ -333,22 +332,17 @@ impl RedundancyEngine {
             };
 
             remove_set.insert(remove_idx);
-            keep_set.insert(if remove_idx == pair.index_a {
-                pair.index_b
-            } else {
-                pair.index_a
-            });
         }
 
-        // Add non-redundant candidates to keep
+        let mut keep_indices = Vec::new();
+        let mut remove_indices = Vec::new();
         for i in 0..n {
-            if !remove_set.contains(&i) {
-                keep_set.insert(i);
+            if remove_set.contains(&i) {
+                remove_indices.push(i);
+            } else {
+                keep_indices.push(i);
             }
         }
-
-        let keep_indices: Vec<usize> = keep_set.into_iter().collect();
-        let remove_indices: Vec<usize> = remove_set.into_iter().collect();
 
         Ok(RedundancyResult {
             total_candidates: n,
@@ -693,5 +687,41 @@ mod tests {
         assert!(engine.temporal_overlap(&a, &b)); // Overlap 15-20 = 5s > 2s
         assert!(!engine.temporal_overlap(&a, &c)); // No overlap
         assert!(!engine.temporal_overlap(&b, &c)); // No overlap
+    }
+
+    #[test]
+    fn test_keep_and_remove_indices_are_disjoint_and_partition_all() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("AUTOSHORTS_CANDIDATE_REDUNDANCY", "1");
+        let config = RedundancyConfig {
+            enabled: true,
+            preserve_higher_scored: true,
+            similarity_threshold: 0.1, // low threshold so words match
+            min_time_gap_sec: 1.0,
+            ..Default::default()
+        };
+        let engine = RedundancyEngine::new(config).unwrap();
+        // 3 candidates where 0 overlaps with 1, and 1 overlaps with 2.
+        // Scores: 0 -> 0.9, 1 -> 0.8, 2 -> 0.7.
+        let candidates = vec![
+            draft(10.0, 30.0, 0.9),
+            draft(15.0, 35.0, 0.8),
+            draft(20.0, 40.0, 0.7),
+        ];
+        let w = words(&[(10.0, 15.0), (16.0, 25.0), (26.0, 40.0)]);
+
+        let res = engine.detect_redundancy("hash", &candidates, &w).unwrap();
+        // keep_indices and remove_indices must be strictly disjoint!
+        let keep_set: std::collections::HashSet<_> = res.keep_indices.iter().collect();
+        let remove_set: std::collections::HashSet<_> = res.remove_indices.iter().collect();
+        std::env::remove_var("AUTOSHORTS_CANDIDATE_REDUNDANCY");
+        assert!(
+            keep_set.is_disjoint(&remove_set),
+            "keep_set and remove_set must not overlap! keep: {:?}, remove: {:?}",
+            keep_set,
+            remove_set
+        );
+        assert_eq!(res.keep_indices.len() + res.remove_indices.len(), 3);
+        assert_eq!(res.redundant_count, res.remove_indices.len());
     }
 }

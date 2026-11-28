@@ -332,6 +332,13 @@ pub fn audio_summary(plan: &AudioIntelligencePlan) -> String {
 
 // ── Sidecar invocation ──────────────────────────────────────────────────────
 
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Run the Python audio-intelligence engine for a candidate range. Returns
 /// None when the feature is disabled, the engine is unavailable, or it
 /// decided the audio needs no correction — in every such case the caller
@@ -362,6 +369,7 @@ pub fn plan_audio_intelligence(
         "autoshorts_audio_words_{}.json",
         uuid::Uuid::new_v4()
     ));
+    let _words_guard = TempFileGuard(words_tmp.clone());
     let words_json = match words {
         Some(w) => serde_json::to_string(w).ok()?,
         None => "[]".to_string(),
@@ -369,26 +377,30 @@ pub fn plan_audio_intelligence(
     std::fs::write(&words_tmp, words_json).ok()?;
 
     // Pacing file (only when a validated plan exists).
-    let pacing_tmp = pacing.map(|p| {
+    let (pacing_tmp, _pacing_guard) = if let Some(p) = pacing {
         let tmp = std::env::temp_dir().join(format!(
             "autoshorts_audio_pacing_{}.json",
             uuid::Uuid::new_v4()
         ));
-        (tmp, serde_json::to_string(p).unwrap_or_default())
-    });
-    if let Some((tmp, json)) = pacing_tmp.as_ref() {
-        std::fs::write(tmp, json).ok()?;
-    }
+        let guard = TempFileGuard(tmp.clone());
+        let json = serde_json::to_string(p).ok()?;
+        std::fs::write(&tmp, json).ok()?;
+        (Some(tmp), Some(guard))
+    } else {
+        (None, None)
+    };
 
     let start_ms = (start_sec * 1000.0) as i64;
     let end_ms = (end_sec * 1000.0) as i64;
     let mut cmd = Command::new(&python);
+    cmd.arg("-B");
+    crate::media::configure_python_command(&mut cmd);
     cmd.arg(&script)
         .arg(source_path)
         .arg(start_ms.to_string())
         .arg(end_ms.to_string())
         .arg(&words_tmp);
-    if let Some((tmp, _)) = pacing_tmp.as_ref() {
+    if let Some(ref tmp) = pacing_tmp {
         cmd.arg(tmp);
     }
     // Bounded: advisory audio analysis (Silero VAD / pause / denoise /
@@ -423,10 +435,6 @@ pub fn plan_audio_intelligence(
         }
         Err(e) => Err(e),
     };
-    let _ = std::fs::remove_file(&words_tmp);
-    if let Some((tmp, _)) = pacing_tmp.as_ref() {
-        let _ = std::fs::remove_file(tmp);
-    }
 
     let out = result.ok()?;
     if !out.success {
@@ -638,5 +646,16 @@ mod tests {
         let mut p = plan_with_chain("");
         p.status = "ok".into();
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn test_temp_file_guard_cleans_up_on_drop() {
+        let p = std::env::temp_dir().join(format!("test_guard_{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&p, "test data").unwrap();
+        assert!(p.exists());
+        {
+            let _g = TempFileGuard(p.clone());
+        }
+        assert!(!p.exists(), "TempFileGuard must clean up on drop");
     }
 }

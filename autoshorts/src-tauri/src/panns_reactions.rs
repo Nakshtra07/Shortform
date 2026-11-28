@@ -327,6 +327,8 @@ impl PannsEngine {
         let python = crate::media::find_python_cmd();
 
         let mut cmd = Command::new(&python);
+        cmd.arg("-B");
+        crate::media::configure_python_command(&mut cmd);
         cmd.arg(&script)
             .arg(source_path)
             .env("AUTOSHORTS_PANNS_MODEL", &self.config.model)

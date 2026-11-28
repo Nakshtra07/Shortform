@@ -129,6 +129,7 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
+        let _ = db.reset_orphaned_cutting_clips();
         Ok(db)
     }
 
@@ -292,7 +293,36 @@ impl Database {
             verify_schema(&conn)?;
         }
 
+        // Deduplicate any legacy duplicates in active_speaker_fusion before creating the unique index
+        conn.execute(
+            "DELETE FROM active_speaker_fusion
+             WHERE rowid NOT IN (
+                 SELECT MAX(rowid)
+                 FROM active_speaker_fusion
+                 GROUP BY candidate_id
+             );",
+            [],
+        )?;
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_active_speaker_fusion_candidate
+             ON active_speaker_fusion(candidate_id);",
+            [],
+        )?;
+
         Ok(())
+    }
+
+    pub fn reset_orphaned_cutting_clips(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let count = conn.execute(
+            "UPDATE clips SET status = 'pending' WHERE status = 'cutting'",
+            [],
+        )?;
+        if count > 0 {
+            println!("[Database] Recovered {} orphaned in-flight clip(s) from 'cutting' to 'pending'", count);
+        }
+        Ok(count)
     }
 
     pub fn create_project(
@@ -385,6 +415,44 @@ impl Database {
             project_from_row,
         )
         .map_err(Into::into)
+    }
+
+    pub fn save_movie_project(
+        &self,
+        source_path: &str,
+        candidates_json: &str,
+        duration: Option<f64>,
+    ) -> Result<Project> {
+        let projects = self.list_projects()?;
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(existing) = projects.into_iter().find(|p| p.source_path == source_path) {
+            let conn = self.conn.lock().expect("database mutex poisoned");
+            conn.execute(
+                "UPDATE projects SET presentation_config = ?1, presentation_mode = 'movie', transcription_mode = 'movie', status = 'ready', source_duration = COALESCE(?2, source_duration), updated_at = ?3 WHERE id = ?4",
+                params![candidates_json, duration, now, existing.id],
+            )?;
+            let mut updated = existing;
+            updated.presentation_config = Some(candidates_json.to_string());
+            updated.presentation_mode = Some("movie".to_string());
+            updated.transcription_mode = "movie".to_string();
+            updated.status = "ready".to_string();
+            return Ok(updated);
+        }
+
+        let project = self.create_project_with_presentation(
+            source_path,
+            "movie",
+            "movie",
+            "4:3",
+            duration,
+            Some("movie"),
+            Some(candidates_json),
+        )?;
+        self.update_project_status(&project.id, "ready", duration)?;
+        let mut updated = project;
+        updated.status = "ready".to_string();
+        Ok(updated)
     }
 
     pub fn project_detail(&self, project_id: &str) -> Result<ProjectDetail> {
@@ -705,6 +773,30 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_clip_for_candidate(&self, candidate_id: &str) -> Result<Option<Clip>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        conn.query_row(
+            "SELECT id, candidate_id, status, output_path, face_track_json, caption_ass_path, render_log, applied_features
+             FROM clips
+             WHERE candidate_id = ?1",
+            params![candidate_id],
+            |row| {
+                Ok(Clip {
+                    id: row.get(0)?,
+                    candidate_id: row.get(1)?,
+                    status: row.get(2)?,
+                    output_path: row.get(3)?,
+                    face_track_json: row.get(4)?,
+                    caption_ass_path: row.get(5)?,
+                    render_log: row.get(6)?,
+                    applied_features: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn set_selected_clip_count(
         &self,
         project_id: &str,
@@ -770,6 +862,28 @@ impl Database {
         )?;
         drop(conn);
         self.list_candidates(project_id)
+    }
+
+    pub fn toggle_candidate_selection(&self, candidate_id: &str) -> Result<Vec<Candidate>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let project_id: String = conn
+            .query_row(
+                "SELECT project_id FROM candidates WHERE id = ?1",
+                params![candidate_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Candidate not found"))?;
+
+        conn.execute(
+            "UPDATE candidates
+             SET selected = CASE WHEN selected = 1 THEN 0 ELSE 1 END
+             WHERE id = ?1",
+            params![candidate_id],
+        )?;
+
+        drop(conn);
+        self.list_candidates(&project_id)
     }
 
     fn list_clips_for_project(&self, project_id: &str) -> Result<Vec<Clip>> {
@@ -2208,6 +2322,8 @@ mod tests {
             reactions_json: None,
             score_source: None,
             scoring_id: None,
+            score_model: None,
+            ..Default::default()
         };
 
         // 1. Verify replace_candidates returns candidate with metadata_json and try_metadata_draft succeeds
@@ -2571,5 +2687,101 @@ mod tests {
         assert_eq!(updated_p1.presentation_config, Some(updated_cfg.to_string()));
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_reset_orphaned_cutting_clips() {
+        let db_path = std::env::temp_dir().join(format!("test_orphan_{}.db", Uuid::new_v4()));
+        let db = Database::open(&db_path).unwrap();
+
+        let proj = db.create_project("/tmp/test.mp4", "local", "clean", "original", Some(100.0)).unwrap();
+        let cand = db
+            .replace_candidates(
+                &proj.id,
+                &[crate::models::CandidateDraft {
+                    start: 10.0,
+                    end: 20.0,
+                    hook: "Hook".to_string(),
+                    rationale: "Rationale".to_string(),
+                    score: 0.9,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        let cand_id = &cand[0].id;
+        db.update_clip_for_candidate(cand_id, "cutting", None, None, None, None)
+            .unwrap();
+
+        let clip_before = db.get_clip_for_candidate(cand_id).unwrap().unwrap();
+        assert_eq!(clip_before.status, "cutting");
+
+        let recovered = db.reset_orphaned_cutting_clips().unwrap();
+        assert_eq!(recovered, 1);
+
+        let clip_after = db.get_clip_for_candidate(cand_id).unwrap().unwrap();
+        assert_eq!(clip_after.status, "pending");
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_active_speaker_fusion_upsert_on_conflict() {
+        let db_path = std::env::temp_dir().join(format!("test_fusion_{}.db", Uuid::new_v4()));
+        let db = Database::open(&db_path).unwrap();
+
+        let proj = db.create_project("/tmp/test.mp4", "local", "clean", "original", Some(100.0)).unwrap();
+        let cand = db
+            .replace_candidates(
+                &proj.id,
+                &[crate::models::CandidateDraft {
+                    start: 0.0,
+                    end: 10.0,
+                    hook: "H".to_string(),
+                    rationale: "R".to_string(),
+                    score: 0.8,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        let intervals = vec![crate::models::ActiveSpeakerState {
+            track_id: 1,
+            application_role: None,
+            diarization_id: None,
+            start: 0.0,
+            end: 5.0,
+            audio_evidence: 0.9,
+            visual_evidence: 0.9,
+            speaking_probability: 0.9,
+            confidence: 0.9,
+            evidence_sources: vec![],
+        }];
+
+        // First insert
+        assert!(db
+            .save_active_speaker_fusion(&cand[0].id, &intervals, "1.0")
+            .is_ok());
+
+        // Second insert (triggers ON CONFLICT)
+        assert!(db
+            .save_active_speaker_fusion(&cand[0].id, &intervals, "1.0")
+            .is_ok());
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_toggle_candidate_selection() {
+        let (db, project_id) = test_db_with_candidates(5);
+        let list = db.list_candidates(&project_id).unwrap();
+        let first_id = &list[0].id;
+        let was_selected = list[0].selected;
+
+        let toggled = db.toggle_candidate_selection(first_id).unwrap();
+        assert_eq!(toggled[0].selected, !was_selected);
+
+        let toggled_back = db.toggle_candidate_selection(first_id).unwrap();
+        assert_eq!(toggled_back[0].selected, was_selected);
     }
 }

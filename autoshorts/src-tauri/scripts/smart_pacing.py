@@ -57,12 +57,13 @@ The `retained` list is the AUTHORITATIVE source->output mapping: it tiles
 [clipStartSec, clipEndSec] exactly and [0, outputDurationSec] exactly.
 """
 
+import sys
+sys.dont_write_bytecode = True
 import json
 import math
 import os
 import re
 import subprocess
-import sys
 
 # ── Conservative thresholds (v1) ────────────────────────────────────────────
 # Tuned for "noticeably tighter, not maximally compressed". Every value is a

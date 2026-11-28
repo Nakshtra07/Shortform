@@ -736,26 +736,14 @@ pub fn render_paced_clip(
     if let Some(a) = &audio_label {
         cmd.args(["-map", &format!("[{}]", a)]);
     }
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "16",
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-movflags",
-        "+faststart",
-    ]);
+    let encoder = crate::media::detect_best_video_encoder();
+    println!("[Smart Pacing Render] Using video encoder: {}", encoder.name());
+    for arg in encoder.encoder_args() {
+        cmd.arg(arg);
+    }
+    for arg in crate::media::VideoEncoderTier::common_color_args() {
+        cmd.arg(arg);
+    }
     if audio_label.is_some() {
         cmd.args(["-c:a", "aac", "-b:a", "192k"]);
     }
@@ -1024,6 +1012,8 @@ fn run_pacing_engine(
         .and_then(|json| std::fs::write(&tmp, json).ok().map(|_| tmp.clone()))?;
 
     let mut cmd = Command::new(&python);
+    cmd.arg("-B");
+    crate::media::configure_python_command(&mut cmd);
     cmd.arg(&script)
         .arg(source_path)
         .arg(start_ms.to_string())

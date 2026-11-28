@@ -208,7 +208,8 @@ impl SceneIntelligenceEngine {
     }
 
     pub fn compute_source_hash(&self, source_path: &str) -> Result<String> {
-        let file = std::fs::File::open(source_path).context("opening source for hashing")?;
+        let file = std::fs::File::open(source_path)
+            .with_context(|| format!("opening source file '{}' for hashing", source_path))?;
         let mut reader = BufReader::new(file);
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 8192];
@@ -317,7 +318,7 @@ impl SceneIntelligenceEngine {
 
         let source_hash = match self.compute_source_hash(source_path) {
             Ok(h) => h,
-            Err(e) => return fallback(&format!("hash failed: {}", e)),
+            Err(e) => return fallback(&format!("hash failed: {:#}", e)),
         };
         if let Some(cached) = self.load_cache(&source_hash) {
             println!(
@@ -352,6 +353,8 @@ impl SceneIntelligenceEngine {
         );
 
         let mut cmd = std::process::Command::new(&python);
+        cmd.arg("-B");
+        crate::media::configure_python_command(&mut cmd);
         cmd.arg(&script)
             .arg(source_path)
             .arg("--cache-dir")

@@ -202,7 +202,8 @@ class TestModelConstruction:
         assert draft.title == "Unlocking the Future of AI"
         assert draft.hook == "Unlocking the Future of AI"
         assert draft.aspect == "portrait"
-        assert draft.layout == "blur"
+        # douyin default template is interview_zh, which uses window layout
+        assert draft.layout == "window"
         assert draft.title_style == "comic"
         assert draft.title_template_version == 6
         assert draft.title_motion is True
@@ -218,12 +219,14 @@ class TestModelConstruction:
             base_payload["presentation_config"]["title_style"] = style
             draft, _, _ = build_draft_and_scene(base_payload, [])
             assert draft.title_template_version == 6
+            assert draft.title_style == style
 
         # Plain / impact / card -> 1
         for style in ["plain", "impact", "card"]:
             base_payload["presentation_config"]["title_style"] = style
             draft, _, _ = build_draft_and_scene(base_payload, [])
             assert draft.title_template_version == 1
+            assert draft.title_style == style
 
     def test_packaging_for_classic_templates(self, base_payload):
         cues = [
@@ -742,5 +745,193 @@ class TestSyntheticMediaAndSubprocess:
         assert not str(resolved_proj).startswith(str(src_tauri_dir)), (
             f"AutoClip data dir {resolved_proj} must not be inside src-tauri ({src_tauri_dir})"
         )
+
+
+def _minimal_payload(
+    strategy: str = "douyin",
+    template: str | None = None,
+    layout: str | None = None,
+    start_sec: float = 0.0,
+    end_sec: float = 30.0,
+) -> dict:
+    config: dict = {"platform_strategy": strategy}
+    if template is not None:
+        config["template"] = template
+    if layout is not None:
+        config["layout"] = layout
+    return {
+        "project_id": "test_proj",
+        "video_path": "/fake/video.mp4",
+        "output_path": "/fake/output.mp4",
+        "candidate": {
+            "id": "cand_001",
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "hook": "Test Hook",
+        },
+        "transcript_words": [],
+        "presentation_config": config,
+    }
+
+
+class TestBuildDraftAndSceneCorrections:
+    """Verify Fix A (Standalone), Fix B (Interview layout), Fix C (Bilibili guard)."""
+
+    def test_default_template_is_standalone_none(self):
+        """Mode 2 default must be standalone none (packaging is None, title_style plain)."""
+        payload = _minimal_payload(strategy="douyin")
+        # Do not supply template key in presentation_config
+        payload["presentation_config"].pop("template", None)
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None, "Default template in Mode 2 must be standalone none"
+        assert draft.title_style == "plain"
+        assert draft.subtitle_style == "clean"
+
+    def test_omitted_presentation_config_defaults_cleanly(self):
+        """When presentation_config is omitted completely, defaults to standalone none, plain, clean."""
+        payload = {
+            "project_id": "test_proj",
+            "video_path": "/fake/video.mp4",
+            "output_path": "/fake/output.mp4",
+            "candidate": {
+                "id": "cand_001",
+                "start_sec": 0.0,
+                "end_sec": 30.0,
+                "hook": "Test Hook",
+            },
+            "transcript_words": [],
+        }
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None
+        assert draft.title_style == "plain"
+        assert draft.subtitle_style == "clean"
+
+    def test_empty_string_template_and_styles_default_cleanly(self):
+        """Empty string template/styles must cleanly default to standalone none, plain, clean."""
+        payload = _minimal_payload(strategy="douyin")
+        payload["presentation_config"] = {
+            "template": "",
+            "title_style": "",
+            "subtitle_style": "",
+        }
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None
+        assert draft.title_style == "plain"
+        assert draft.subtitle_style == "clean"
+
+    def test_unknown_styles_fallback_to_clean_and_plain(self):
+        """Unknown title and subtitle styles must fallback to plain and clean respectively."""
+        payload = _minimal_payload(strategy="douyin")
+        payload["presentation_config"] = {
+            "template": "none",
+            "title_style": "nonexistent_style",
+            "subtitle_style": "unknown_subtitle",
+        }
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None
+        assert draft.title_style == "plain"
+        assert draft.subtitle_style == "clean"
+
+    def test_standalone_template_none_sets_packaging_none(self):
+        """Fix A: template='none' must produce draft.packaging is None."""
+        payload = _minimal_payload(strategy="douyin", template="none")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None, "Standalone mode must not create a Packaging object"
+
+    def test_interview_zh_sets_packaging(self):
+        """interview_zh must produce a Packaging object (packaged rendering path)."""
+        payload = _minimal_payload(strategy="tiktok", template="interview_zh")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is not None
+        assert draft.packaging.template == "interview_zh"
+
+    def test_podcast_en_sets_packaging(self):
+        """podcast_en must produce a Packaging object."""
+        payload = _minimal_payload(strategy="tiktok", template="podcast_en")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is not None
+        assert draft.packaging.template == "podcast_en"
+
+    def test_interview_zh_forces_window_layout_for_douyin(self):
+        """Fix B: interview_zh on douyin (default layout=blur) must use window layout."""
+        payload = _minimal_payload(strategy="douyin", template="interview_zh")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.layout == "window", (
+            f"Expected layout='window' for interview_zh/douyin, got '{draft.layout}'"
+        )
+
+    def test_interview_zh_forces_window_layout_for_youtube_shorts(self):
+        """Fix B: interview_zh on youtube_shorts (default layout=crop) must use window layout."""
+        payload = _minimal_payload(strategy="youtube_shorts", template="interview_zh")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.layout == "window", (
+            f"Expected layout='window' for interview_zh/youtube_shorts, got '{draft.layout}'"
+        )
+
+    def test_podcast_en_preserves_crop_layout_for_tiktok(self):
+        """podcast_en on tiktok (default layout=crop) must NOT be overridden to window."""
+        payload = _minimal_payload(strategy="tiktok", template="podcast_en")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.layout == "crop", (
+            f"Expected layout='crop' for podcast_en/tiktok, got '{draft.layout}'"
+        )
+
+    def test_bilibili_interview_zh_coerced_to_standalone(self):
+        """Fix C: bilibili is landscape; interview_zh must be rejected and packaging set to None."""
+        payload = _minimal_payload(strategy="bilibili", template="interview_zh")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None, (
+            "Bilibili (landscape) + interview_zh (portrait packaging) must coerce to standalone"
+        )
+
+    def test_bilibili_podcast_en_coerced_to_standalone(self):
+        """Fix C: bilibili is landscape; podcast_en must also be rejected."""
+        payload = _minimal_payload(strategy="bilibili", template="podcast_en")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None, (
+            "Bilibili (landscape) + podcast_en (portrait packaging) must coerce to standalone"
+        )
+
+    def test_bilibili_standalone_is_accepted(self):
+        """Bilibili with template=none must work without packaging."""
+        payload = _minimal_payload(strategy="bilibili", template="none")
+        draft, scene, strat = build_draft_and_scene(payload, [])
+        assert draft.packaging is None
+
+    def test_standalone_subtitle_style_reaches_draft(self):
+        """Standalone mode must pass the selected subtitle_style into Draft."""
+        payload = _minimal_payload(strategy="douyin", template="none")
+        payload["presentation_config"]["subtitle_style"] = "box"
+        draft, _, _ = build_draft_and_scene(payload, [])
+        assert draft.subtitle_style == "box"
+
+    def test_standalone_title_style_reaches_draft(self):
+        """Standalone mode must pass the selected title_style into Draft."""
+        payload = _minimal_payload(strategy="douyin", template="none")
+        payload["presentation_config"]["title_style"] = "neon"
+        draft, _, _ = build_draft_and_scene(payload, [])
+        assert draft.title_style == "neon"
+
+    def test_standalone_title_motion_reaches_draft(self):
+        """Standalone mode must pass title_motion into Draft."""
+        payload = _minimal_payload(strategy="douyin", template="none")
+        payload["presentation_config"]["title_motion"] = True
+        draft, _, _ = build_draft_and_scene(payload, [])
+        assert draft.title_motion is True
+
+    def test_layout_none_coerced_to_fit_for_draft_validation(self):
+        """layout='none' must be safely coerced to 'fit' to satisfy Draft schema."""
+        payload = _minimal_payload(strategy="original", template="none")
+        payload["presentation_config"]["layout"] = "none"
+        draft, _, _ = build_draft_and_scene(payload, [])
+        assert draft.layout == "fit"
+
+    def test_invalid_layout_coerced_to_fit(self):
+        """An unknown layout value must be coerced to 'fit'."""
+        payload = _minimal_payload(strategy="douyin", template="none")
+        payload["presentation_config"]["layout"] = "invalid_layout"
+        draft, _, _ = build_draft_and_scene(payload, [])
+        assert draft.layout == "fit"
+
 
 

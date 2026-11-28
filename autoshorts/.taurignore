@@ -1,0 +1,17 @@
+# Ignore runtime caches, Python bytecode, temporary files, and scripts from dev reload watcher
+src-tauri/scripts/
+src-tauri/scripts/**
+**/__pycache__/**
+**/*.pyc
+src-tauri/target/
+*.tmp*
+*.db
+*.sqlite*
+movie_intelligence/**
+src-tauri/movie_intelligence/**
+**/.cache/**
+*.wav
+*.mp4
+*.mkv
+*.mov
+*.json
