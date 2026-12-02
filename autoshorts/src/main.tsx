@@ -138,6 +138,11 @@ interface AudioTrackInfo {
   bitrateKbps?: number | null;
 }
 
+interface VideoQualityOption {
+  height: number;
+  label: string;
+}
+
 interface YoutubeProbeResult {
   isSafe: boolean;
   license?: string | null;
@@ -145,6 +150,8 @@ interface YoutubeProbeResult {
   duration?: number | null;
   audioTracks: AudioTrackInfo[];
   defaultAudioFormatId?: string | null;
+  availableQualities: VideoQualityOption[];
+  bestQualityLabel?: string | null;
 }
 
 // Score provenance from the backend's candidate metadata. "llm" = a genuine
@@ -382,7 +389,19 @@ function App() {
   const [youtubeError, setYoutubeError] = useState<string | null>(null);
   const [youtubeAudioTracks, setYoutubeAudioTracks] = useState<AudioTrackInfo[]>([]);
   const [selectedAudioFormatId, setSelectedAudioFormatId] = useState<string | null>(null);
+  const [youtubeQualityOptions, setYoutubeQualityOptions] = useState<VideoQualityOption[]>([]);
+  const [selectedMaxHeight, setSelectedMaxHeight] = useState<number | null>(null);
+  const [youtubeBestQualityLabel, setYoutubeBestQualityLabel] = useState<string | null>(null);
   const [youtubeVideoTitle, setYoutubeVideoTitle] = useState<string | null>(null);
+  const [youtubeProgress, setYoutubeProgress] = useState<{
+    percent: number;
+    stage: string;
+    speed?: string | null;
+    eta?: string | null;
+    downloaded?: string | null;
+    total?: string | null;
+    statusText: string;
+  } | null>(null);
 
   // Style Studio Drawer State (Screen D & E)
   const [styleStudioOpen, setStyleStudioOpen] = useState(false);
@@ -1104,14 +1123,29 @@ function App() {
     }
   }
 
+  function clearYoutubeSelectionState() {
+    setYoutubeWarningLicense(null);
+    setYoutubeError(null);
+    setYoutubeAudioTracks([]);
+    setSelectedAudioFormatId(null);
+    setYoutubeQualityOptions([]);
+    setSelectedMaxHeight(null);
+    setYoutubeBestQualityLabel(null);
+    setYoutubeVideoTitle(null);
+  }
+
+  function closeYoutubeModal() {
+    setYoutubeModalOpen(false);
+    setYoutubeUrl("");
+    setYoutubeStatus("idle");
+    clearYoutubeSelectionState();
+  }
+
   async function handleYoutubeImport() {
     if (!youtubeUrl) return;
     setYoutubeStatus("checking");
-    setYoutubeError(null);
     setError(null);
-    setYoutubeAudioTracks([]);
-    setSelectedAudioFormatId(null);
-    setYoutubeVideoTitle(null);
+    clearYoutubeSelectionState();
     try {
       console.log("[YouTube Frontend] Probing media for:", youtubeUrl, "browser:", youtubeBrowser);
       const result = await invoke<YoutubeProbeResult>("probe_youtube_media", {
@@ -1121,10 +1155,15 @@ function App() {
       });
       console.log("[YouTube Frontend] Probe media result:", result);
       const tracks = result.audioTracks || [];
+      const qualities = result.availableQualities || [];
       setYoutubeAudioTracks(tracks);
+      setYoutubeQualityOptions(qualities);
+      setYoutubeBestQualityLabel(result.bestQualityLabel || null);
       setYoutubeVideoTitle(result.title || null);
       const chosenDefaultId = result.defaultAudioFormatId || (tracks.length > 0 ? tracks[0].formatId : null);
+      const chosenDefaultHeight = qualities.length > 0 ? qualities[0].height : null;
       setSelectedAudioFormatId(chosenDefaultId);
+      setSelectedMaxHeight(chosenDefaultHeight);
 
       if (!result.isSafe) {
         setYoutubeWarningLicense(result.license || "Unknown / Not specified");
@@ -1132,13 +1171,13 @@ function App() {
         return;
       }
 
-      if (tracks.length > 1) {
-        // Multi-track audio detected! Prompt user with interactive selector
+      if (qualities.length > 1 || tracks.length > 1) {
+        // Prompt user to choose quality (e.g. 4K vs Full HD) and/or audio track before downloading
         setYoutubeStatus("ready");
         return;
       }
 
-      await executeYoutubeDownload(chosenDefaultId);
+      await executeYoutubeDownload(chosenDefaultId, chosenDefaultHeight);
     } catch (err: any) {
       const errMsg = err?.toString() || "Failed to check YouTube video details.";
       console.error("[YouTube Frontend] Probe error:", errMsg);
@@ -1148,28 +1187,45 @@ function App() {
     }
   }
 
-  async function executeYoutubeDownload(audioFormatIdOverride?: string | null) {
+  async function executeYoutubeDownload(audioFormatIdOverride?: string | null, maxHeightOverride?: number | null) {
     setYoutubeStatus("downloading");
+    setYoutubeProgress({
+      percent: 2,
+      stage: "probing",
+      statusText: "Checking disk space & preparing download...",
+    });
     setYoutubeError(null);
     setError(null);
     const chosenFormatId = audioFormatIdOverride !== undefined ? audioFormatIdOverride : selectedAudioFormatId;
+    const chosenMaxHeight =
+      maxHeightOverride !== undefined
+        ? maxHeightOverride
+        : selectedMaxHeight ?? (youtubeQualityOptions.length > 0 ? youtubeQualityOptions[0].height : null);
+    const unlisten = await listen<any>("youtube-download-progress", (event) => {
+      if (event.payload) {
+        setYoutubeProgress(event.payload);
+      }
+    });
     try {
-      console.log("[YouTube Frontend] Starting download for:", youtubeUrl, "audio format:", chosenFormatId, "browser:", youtubeBrowser);
+      console.log(
+        "[YouTube Frontend] Starting download for:",
+        youtubeUrl,
+        "maxHeight:",
+        chosenMaxHeight,
+        "audio format:",
+        chosenFormatId,
+        "browser:",
+        youtubeBrowser
+      );
       const downloadedPath = await invoke<string>("download_youtube_video", {
         url: youtubeUrl,
         audioFormatId: chosenFormatId || null,
+        maxHeight: chosenMaxHeight || null,
         browser: youtubeBrowser !== "auto" ? youtubeBrowser : null,
         cookiesPath: youtubeCookiesPath.trim() || null,
       });
       console.log("[YouTube Frontend] Download completed successfully. Path:", downloadedPath);
-      setYoutubeModalOpen(false);
-      setYoutubeUrl("");
-      setYoutubeStatus("idle");
-      setYoutubeWarningLicense(null);
-      setYoutubeError(null);
-      setYoutubeAudioTracks([]);
-      setSelectedAudioFormatId(null);
-      setYoutubeVideoTitle(null);
+      closeYoutubeModal();
       setSelectedStyle("preset_minimal_capsule");
       setSelectedFramingMode("adaptive");
       setSelectedPresentationMode("autoshorts");
@@ -1185,7 +1241,16 @@ function App() {
       console.error("[YouTube Frontend] Download error:", errMsg);
       setYoutubeError(errMsg);
       setError(errMsg);
-      setYoutubeStatus(youtubeAudioTracks.length > 1 ? "ready" : "idle");
+      setYoutubeStatus(
+        youtubeWarningLicense
+          ? "warning"
+          : youtubeQualityOptions.length > 1 || youtubeAudioTracks.length > 1
+          ? "ready"
+          : "idle"
+      );
+    } finally {
+      unlisten();
+      setYoutubeProgress(null);
     }
   }
 
@@ -4147,11 +4212,13 @@ function App() {
                 value={youtubeUrl}
                 onChange={(e) => {
                   setYoutubeUrl(e.target.value);
-                  if (youtubeAudioTracks.length > 0 || youtubeVideoTitle) {
-                    setYoutubeAudioTracks([]);
-                    setSelectedAudioFormatId(null);
-                    setYoutubeVideoTitle(null);
-                    setYoutubeWarningLicense(null);
+                  if (
+                    youtubeAudioTracks.length > 0 ||
+                    youtubeQualityOptions.length > 0 ||
+                    youtubeVideoTitle ||
+                    youtubeWarningLicense
+                  ) {
+                    clearYoutubeSelectionState();
                     setYoutubeStatus("idle");
                   }
                 }}
@@ -4163,6 +4230,49 @@ function App() {
                 <div style={{ marginBottom: "1rem", padding: "0.6rem 0.85rem", background: "rgba(255, 255, 255, 0.04)", borderRadius: "8px", border: "1px solid var(--border)", fontSize: "0.88rem" }}>
                   <div style={{ fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--muted-foreground)", marginBottom: "0.25rem", fontWeight: 600 }}>Video Found</div>
                   <div style={{ fontWeight: 500, color: "var(--foreground)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{youtubeVideoTitle}</div>
+                </div>
+              )}
+
+              {youtubeQualityOptions.length > 0 && youtubeStatus !== "checking" && (
+                <div style={{ marginBottom: "1.1rem", padding: "0.85rem", background: "rgba(16, 185, 129, 0.08)", borderRadius: "8px", border: "1px solid rgba(16, 185, 129, 0.3)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.55rem", flexWrap: "wrap" }}>
+                    <label style={{ fontSize: "0.85rem", fontWeight: 600, color: "var(--foreground)" }}>
+                      Select Video Quality
+                    </label>
+                    {youtubeBestQualityLabel && (
+                      <span style={{ fontSize: "0.75rem", color: "var(--muted-foreground)" }}>
+                        Best available: <strong style={{ color: "var(--foreground)" }}>{youtubeBestQualityLabel}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
+                    {youtubeQualityOptions.map((opt) => {
+                      const isSelected = (selectedMaxHeight ?? youtubeQualityOptions[0]?.height) === opt.height;
+                      return (
+                        <button
+                          key={opt.height}
+                          type="button"
+                          onClick={() => setSelectedMaxHeight(opt.height)}
+                          disabled={youtubeStatus === "downloading"}
+                          style={{
+                            flex: "1 1 140px",
+                            padding: "0.6rem 0.85rem",
+                            borderRadius: "6px",
+                            border: isSelected ? "1.5px solid #10b981" : "1px solid var(--border)",
+                            background: isSelected ? "rgba(16, 185, 129, 0.18)" : "var(--background)",
+                            color: "var(--foreground)",
+                            fontSize: "0.88rem",
+                            fontWeight: isSelected ? 600 : 500,
+                            cursor: youtubeStatus === "downloading" ? "not-allowed" : "pointer",
+                            opacity: youtubeStatus === "downloading" && !isSelected ? 0.55 : 1,
+                            transition: "all 0.15s ease",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -4227,25 +4337,50 @@ function App() {
               )}
 
               {youtubeStatus === "downloading" && (
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "0.75rem", padding: "1.5rem 0", color: "var(--foreground)" }}>
-                  <Loader2 className="spin" size={24} />
-                  <span style={{ fontSize: "1rem" }}>Downloading video…</span>
+                <div style={{ padding: "1rem 0.25rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", color: "var(--foreground)", minWidth: 0 }}>
+                      <Loader2 className="spin" size={18} style={{ flexShrink: 0, color: "var(--accent-mint)" }} />
+                      <span style={{ fontSize: "0.92rem", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {youtubeProgress?.statusText || "Downloading video…"}
+                      </span>
+                    </div>
+                    <span className="download-percentage" style={{ flexShrink: 0, fontSize: "0.95rem" }}>
+                      {Math.round(youtubeProgress?.percent ?? 0)}%
+                    </span>
+                  </div>
+
+                  <div className="progress-bar-container" style={{ height: "10px" }}>
+                    <div
+                      className="progress-bar-fill"
+                      style={{ width: `${Math.min(100, Math.max(2, youtubeProgress?.percent ?? 2))}%` }}
+                    />
+                  </div>
+
+                  <div className="download-stats" style={{ fontSize: "0.8rem" }}>
+                    <span className="download-status">
+                      {youtubeProgress?.downloaded && youtubeProgress?.total
+                        ? `${youtubeProgress.downloaded} / ${youtubeProgress.total}`
+                        : youtubeProgress?.downloaded
+                        ? `${youtubeProgress.downloaded} downloaded`
+                        : "Preparing streams..."}
+                    </span>
+                    <span style={{ color: "var(--text-secondary)", flexShrink: 0 }}>
+                      {[
+                        youtubeProgress?.speed || null,
+                        youtubeProgress?.eta ? `ETA ${youtubeProgress.eta}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" • ")}
+                    </span>
+                  </div>
                 </div>
               )}
 
               <div className="style-modal-actions" style={{ marginTop: "1rem" }}>
                 <button 
                   className="btn-cancel" 
-                  onClick={() => {
-                    setYoutubeModalOpen(false);
-                    setYoutubeUrl("");
-                    setYoutubeStatus("idle");
-                    setYoutubeWarningLicense(null);
-                    setYoutubeError(null);
-                    setYoutubeAudioTracks([]);
-                    setSelectedAudioFormatId(null);
-                    setYoutubeVideoTitle(null);
-                  }}
+                  onClick={closeYoutubeModal}
                   disabled={youtubeStatus === "checking" || youtubeStatus === "downloading"}
                 >
                   Cancel

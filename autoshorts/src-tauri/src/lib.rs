@@ -3686,20 +3686,26 @@ async fn probe_youtube_media(
 
 #[tauri::command]
 async fn download_youtube_video(
+    app: tauri::AppHandle,
     url: String,
     audio_format_id: Option<String>,
+    max_height: Option<u32>,
     browser: Option<String>,
     cookies_path: Option<String>,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let downloads_dir = dirs::download_dir()
             .ok_or_else(|| "Could not locate Downloads folder on your system.".to_string())?;
-        let path = youtube::download_video_with_audio_track(
+        let path = youtube::download_video_with_options(
             &url,
             &downloads_dir,
             audio_format_id.as_deref(),
+            max_height,
             browser.as_deref(),
             cookies_path.as_deref(),
+            |progress| {
+                let _ = app.emit("youtube-download-progress", &progress);
+            },
         )?;
         Ok(path.to_string_lossy().to_string())
     })

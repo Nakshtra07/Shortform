@@ -1,9 +1,272 @@
 use std::{
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
+    sync::Mutex,
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YoutubeDownloadProgress {
+    pub percent: f64,
+    pub stage: String,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub downloaded: Option<String>,
+    pub total: Option<String>,
+    pub status_text: String,
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{:.0} KiB", (bytes as f64 / 1024.0).max(1.0))
+    }
+}
+
+fn clean_ytdlp_field(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parses a structured `YT_PROGRESS|...` line emitted by `yt-dlp --progress-template`.
+pub fn parse_ytdlp_progress_line(line: &str, needs_merge: bool) -> Option<YoutubeDownloadProgress> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("YT_PROGRESS|") {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+
+    match parts[1] {
+        "dl" if parts.len() >= 11 => {
+            let status = parts[2].trim();
+            let dl_bytes = parts[6].trim().parse::<u64>().ok();
+            let tot_bytes = parts[7]
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .or_else(|| parts[8].trim().parse::<u64>().ok());
+
+            let stream_pct = parts[3]
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .or_else(|| match (dl_bytes, tot_bytes) {
+                    (Some(d), Some(t)) if t > 0 => Some((d as f64 / t as f64) * 100.0),
+                    _ => None,
+                })
+                .unwrap_or(if status == "finished" { 100.0 } else { 0.0 })
+                .clamp(0.0, 100.0);
+
+            let speed = clean_ytdlp_field(parts[4]);
+            let eta = clean_ytdlp_field(parts[5]);
+            let downloaded = dl_bytes.map(format_bytes_human);
+            let total = tot_bytes.map(format_bytes_human);
+
+            let vcodec = parts[9].trim();
+            let acodec = parts[10].trim();
+            let has_video = !vcodec.is_empty() && vcodec != "none" && vcodec != "NA";
+            let has_audio = !acodec.is_empty() && acodec != "none" && acodec != "NA";
+
+            let (percent, stage, status_text) = if !needs_merge || (has_video && has_audio) {
+                let mapped = stream_pct * 0.98;
+                let msg = if status == "finished" {
+                    "Download finished, finalizing file...".to_string()
+                } else {
+                    "Downloading video & audio...".to_string()
+                };
+                (mapped, "downloading".to_string(), msg)
+            } else if has_video && !has_audio {
+                let mapped = stream_pct * 0.85;
+                let msg = if status == "finished" {
+                    "Video stream complete. Fetching audio track...".to_string()
+                } else {
+                    "Downloading video stream...".to_string()
+                };
+                (mapped, "downloading_video".to_string(), msg)
+            } else if !has_video && has_audio {
+                let mapped = 85.0 + stream_pct * 0.10;
+                let msg = if status == "finished" {
+                    "Audio stream complete. Preparing FFmpeg merge...".to_string()
+                } else {
+                    "Downloading audio track...".to_string()
+                };
+                (mapped, "downloading_audio".to_string(), msg)
+            } else {
+                let mapped = stream_pct * 0.95;
+                (
+                    mapped,
+                    "downloading".to_string(),
+                    "Downloading media stream...".to_string(),
+                )
+            };
+
+            Some(YoutubeDownloadProgress {
+                percent,
+                stage,
+                speed,
+                eta,
+                downloaded,
+                total,
+                status_text,
+            })
+        }
+        "pp" if parts.len() >= 4 => {
+            let pp_status = parts[2].trim();
+            let pp_name = parts[3].trim();
+            if pp_name.contains("Merger") || pp_name.contains("FFmpeg") {
+                let (percent, status_text) = if pp_status == "finished" {
+                    (98.0, "FFmpeg merge finished. Moving file...".to_string())
+                } else {
+                    (96.0, "Merging video & audio streams (FFmpeg)...".to_string())
+                };
+                Some(YoutubeDownloadProgress {
+                    percent,
+                    stage: "merging".to_string(),
+                    speed: None,
+                    eta: None,
+                    downloaded: None,
+                    total: None,
+                    status_text,
+                })
+            } else if pp_name.contains("MoveFiles") {
+                Some(YoutubeDownloadProgress {
+                    percent: 99.0,
+                    stage: "finalizing".to_string(),
+                    speed: None,
+                    eta: None,
+                    downloaded: None,
+                    total: None,
+                    status_text: "Saving final video file...".to_string(),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct StreamedCmdOutput {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_ytdlp_with_progress<F>(
+    ytdlp_path: &Path,
+    args: &[String],
+    needs_merge: bool,
+    on_progress: &F,
+) -> Result<StreamedCmdOutput, String>
+where
+    F: Fn(YoutubeDownloadProgress) + Send + Sync,
+{
+    let mut child = Command::new(ytdlp_path)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Failed to execute yt-dlp binary at {}: {}",
+                ytdlp_path.display(),
+                e
+            )
+        })?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture yt-dlp stdout".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture yt-dlp stderr".to_string())?;
+
+    let emit_guard = Mutex::new((Instant::now(), String::new(), -1.0f64));
+    let maybe_emit = |prog: YoutubeDownloadProgress| {
+        if let Ok(mut guard) = emit_guard.lock() {
+            let (ref mut last_time, ref mut last_stage, ref mut last_pct) = *guard;
+            let stage_changed = prog.stage != *last_stage;
+            let monotonic_pct = prog.percent.max(*last_pct).clamp(0.0, 100.0);
+            let elapsed_ms = last_time.elapsed().as_millis();
+            let delta = (monotonic_pct - *last_pct).abs();
+            if stage_changed || delta >= 0.5 || elapsed_ms >= 150 || monotonic_pct >= 98.0 {
+                *last_time = Instant::now();
+                *last_stage = prog.stage.clone();
+                *last_pct = monotonic_pct;
+                let mut adjusted = prog;
+                adjusted.percent = monotonic_pct;
+                drop(guard);
+                on_progress(adjusted);
+            }
+        }
+    };
+
+    let (stdout_str, stderr_str) = std::thread::scope(|scope| {
+        let stderr_handle = scope.spawn(|| {
+            let mut collected = Vec::new();
+            let reader = BufReader::new(stderr_pipe);
+            for line_res in reader.lines() {
+                if let Ok(line) = line_res {
+                    if let Some(prog) = parse_ytdlp_progress_line(&line, needs_merge) {
+                        maybe_emit(prog);
+                    } else {
+                        collected.push(line);
+                    }
+                }
+            }
+            collected.join("\n")
+        });
+
+        let mut stdout_collected = Vec::new();
+        let reader = BufReader::new(stdout_pipe);
+        for line_res in reader.lines() {
+            if let Ok(line) = line_res {
+                if let Some(prog) = parse_ytdlp_progress_line(&line, needs_merge) {
+                    maybe_emit(prog);
+                } else {
+                    stdout_collected.push(line);
+                }
+            }
+        }
+
+        let err_str = stderr_handle.join().unwrap_or_default();
+        (stdout_collected.join("\n"), err_str)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on yt-dlp process: {e}"))?;
+
+    Ok(StreamedCmdOutput {
+        status,
+        stdout: stdout_str,
+        stderr: stderr_str,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +286,13 @@ pub struct AudioTrackInfo {
     pub bitrate_kbps: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoQualityOption {
+    pub height: u32,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct YoutubeProbeResult {
@@ -32,6 +302,8 @@ pub struct YoutubeProbeResult {
     pub duration: Option<f64>,
     pub audio_tracks: Vec<AudioTrackInfo>,
     pub default_audio_format_id: Option<String>,
+    pub available_qualities: Vec<VideoQualityOption>,
+    pub best_quality_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,10 +439,72 @@ pub fn is_cookie_lock_or_access_error(stderr: &str) -> (bool, Option<&'static st
     }
 }
 
+/// Detects FFmpeg muxing / postprocessing or out-of-disk-space errors in yt-dlp stderr.
+pub fn is_postprocessing_or_disk_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("postprocessing: conversion failed")
+        || lower.contains("conversion failed!")
+        || lower.contains("no space left on device")
+        || lower.contains("not enough space")
+        || lower.contains("errno 28")
+        || lower.contains("error writing trailer")
+}
+
+/// Returns free disk space (in bytes) available for `path`, if queryable.
+#[cfg(windows)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut target = path;
+    while !target.exists() {
+        match target.parent() {
+            Some(p) => target = p,
+            None => break,
+        }
+    }
+
+    let wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok != 0 {
+        Some(free_to_caller)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
 /// Generates a structured, actionable error message for the user.
 pub fn format_actionable_error(stderr: &str, attempted_auths: &[String]) -> String {
     let (is_lock, lock_hint) = is_cookie_lock_or_access_error(stderr);
     let is_bot = is_bot_verification_error(stderr);
+    let is_pp = is_postprocessing_or_disk_error(stderr);
 
     let mut msg = String::new();
 
@@ -196,6 +530,14 @@ pub fn format_actionable_error(stderr: &str, attempted_auths: &[String]) -> Stri
         msg.push_str(
             "2. Or switch the YouTube Authentication Browser to 'Firefox' or 'Auto' in Settings.\n",
         );
+    } else if is_pp {
+        msg.push_str("YouTube Remux / Postprocessing Failed (Often Caused by Low Disk Space in Downloads):\n");
+        msg.push_str("FFmpeg failed while merging the video and audio streams.\n\n");
+        msg.push_str("Likely Causes & Steps to Resolve:\n");
+        msg.push_str("1. Free up space on your C: drive (merging separate streams temporarily requires ~2.2x the video size).\n");
+        msg.push_str("2. Lower target resolution via AUTOSHORTS_YOUTUBE_MAX_HEIGHT=1080 or 720 if disk space is limited.\n\n");
+        msg.push_str("Raw yt-dlp output:\n");
+        msg.push_str(stderr.trim());
     } else {
         msg.push_str("YouTube Download / Metadata Request Failed:\n");
         msg.push_str(stderr.trim());
@@ -499,6 +841,47 @@ pub fn build_format_selector(audio_format_id: Option<&str>) -> String {
     "bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best".to_string()
 }
 
+/// Builds a tier-aware yt-dlp `--format` selector respecting both custom audio tracks and an
+/// optional maximum video height ceiling (`max_height`).
+/// Crucially, `FormatFallbackTier::BestCombined` always prefers a single pre-muxed progressive
+/// stream (no FFmpeg merge or 2x remux disk space needed), even when an `audio_format_id` is set.
+pub fn build_tier_format_selector(
+    tier: FormatFallbackTier,
+    audio_format_id: Option<&str>,
+    max_height: Option<u32>,
+) -> String {
+    let h = max_height
+        .map(|v| format!("[height<={}]", v))
+        .unwrap_or_default();
+    let aid_clean = audio_format_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match tier {
+        FormatFallbackTier::BestCombined => {
+            if let Some(m) = max_height {
+                format!("best[ext=mp4][height<={m}]/best[height<={m}]/best[ext=mp4]/best")
+            } else {
+                "best[ext=mp4]/best".to_string()
+            }
+        }
+        FormatFallbackTier::BestSeparateMp4 | FormatFallbackTier::BestSeparateMkv => {
+            if let Some(id) = aid_clean {
+                format!(
+                    "bestvideo{h}+{id}/bestvideo*{h}+{id}/best{h}/best",
+                    h = h,
+                    id = id
+                )
+            } else {
+                format!(
+                    "bestvideo{h}+bestaudio[format_note*=original]/bestvideo{h}+bestaudio/bestvideo*{h}+bestaudio/bestvideo{h}+bestaudio*/best{h}/best",
+                    h = h
+                )
+            }
+        }
+    }
+}
+
 pub fn probe_media(
     url: &str,
     browser_pref: Option<&str>,
@@ -561,10 +944,13 @@ pub fn probe_media(
                 let formats = parsed.get("formats").and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
                 let audio_tracks = parse_audio_tracks_from_formats(formats);
                 let default_audio_format_id = audio_tracks.first().map(|t| t.format_id.clone());
+                let (available_qualities, best_quality_label) = parse_video_quality_options_from_formats(formats);
 
                 println!(
-                    "[YouTube Media Probe] Success: Title: {:?}, Audio Tracks: {}, Default Format: {:?}",
+                    "[YouTube Media Probe] Success: Title: {:?}, Best Quality: {:?}, Quality Options: {}, Audio Tracks: {}, Default Format: {:?}",
                     title,
+                    best_quality_label,
+                    available_qualities.len(),
                     audio_tracks.len(),
                     default_audio_format_id
                 );
@@ -576,6 +962,8 @@ pub fn probe_media(
                     duration,
                     audio_tracks,
                     default_audio_format_id,
+                    available_qualities,
+                    best_quality_label,
                 });
             }
         }
@@ -944,6 +1332,7 @@ impl FormatFallbackTier {
 pub fn build_probe_args(url: &str, auth: &YoutubeAuthMode) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--ignore-config".to_string(),
+        "--no-update".to_string(),
     ];
     args.extend(build_network_args());
     args.extend(build_extractor_args());
@@ -1063,12 +1452,336 @@ pub fn parse_higher_quality_from_json(json_str: &str, current_height: u32) -> Op
     parse_higher_quality_from_formats(formats, current_height)
 }
 
-/// Queries yt-dlp metadata to determine available video quality using the configured authentication strategy chain.
-pub fn query_available_quality(
+/// Maps a nominal resolution short-side height (e.g., 2160, 1440, 1080, 720) to a clean, size-free user label.
+pub fn quality_label_for_height(nominal_height: u32) -> String {
+    if nominal_height >= 4320 {
+        "8K (4320p)".to_string()
+    } else if nominal_height >= 2160 {
+        "4K (2160p)".to_string()
+    } else if nominal_height >= 1440 {
+        "2K (1440p)".to_string()
+    } else if nominal_height >= 1080 {
+        "Full HD (1080p)".to_string()
+    } else if nominal_height >= 720 {
+        "HD (720p)".to_string()
+    } else if nominal_height >= 480 {
+        "SD (480p)".to_string()
+    } else {
+        format!("{}p", nominal_height)
+    }
+}
+
+/// Extracts selectable video quality choices (highest first, without file sizes) and the best detected quality label
+/// from yt-dlp `formats` metadata. Uses short-side resolution so portrait 1080x1920 isn't mislabeled as 2K.
+pub fn parse_video_quality_options_from_formats(
+    formats: &[serde_json::Value],
+) -> (Vec<VideoQualityOption>, Option<String>) {
+    let Some(avail) = parse_available_quality_from_formats(formats) else {
+        return (Vec::new(), None);
+    };
+
+    let is_portrait = avail.max_width > 0 && avail.max_height > avail.max_width;
+    let nominal_best = if avail.max_width > 0 && avail.max_height > 0 {
+        avail.max_width.min(avail.max_height)
+    } else {
+        avail.max_height
+    };
+
+    let best_label = quality_label_for_height(nominal_best);
+    let mut options: Vec<VideoQualityOption> = Vec::new();
+
+    if nominal_best >= 2160 {
+        if nominal_best >= 4320 {
+            options.push(VideoQualityOption {
+                height: avail.max_height,
+                label: "8K (4320p)".to_string(),
+            });
+            options.push(VideoQualityOption {
+                height: if is_portrait { 3840 } else { 2160 },
+                label: "4K (2160p)".to_string(),
+            });
+        } else {
+            options.push(VideoQualityOption {
+                height: avail.max_height,
+                label: "4K (2160p)".to_string(),
+            });
+        }
+        options.push(VideoQualityOption {
+            height: if is_portrait { 1920 } else { 1080 },
+            label: "Full HD (1080p)".to_string(),
+        });
+    } else if nominal_best >= 1440 {
+        options.push(VideoQualityOption {
+            height: avail.max_height,
+            label: "2K (1440p)".to_string(),
+        });
+        options.push(VideoQualityOption {
+            height: if is_portrait { 1920 } else { 1080 },
+            label: "Full HD (1080p)".to_string(),
+        });
+    } else {
+        options.push(VideoQualityOption {
+            height: avail.max_height,
+            label: best_label.clone(),
+        });
+    }
+
+    (options, Some(best_label))
+}
+
+/// Estimated download footprint across resolution brackets from yt-dlp metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatSizeProfile {
+    pub available: AvailableQuality,
+    pub duration_sec: Option<f64>,
+    /// Pairs of `(max_height_bracket, estimated_video_plus_audio_bytes)` sorted descending by height.
+    pub tier_sizes: Vec<(u32, u64)>,
+}
+
+fn estimate_format_bytes(fmt: &serde_json::Value, duration_sec: Option<f64>) -> Option<u64> {
+    if let Some(sz) = fmt.get("filesize").and_then(|v| v.as_u64()) {
+        if sz > 0 {
+            return Some(sz);
+        }
+    }
+    if let Some(approx) = fmt.get("filesize_approx").and_then(|v| v.as_u64()) {
+        if approx > 0 {
+            return Some(approx);
+        }
+    }
+    if let (Some(tbr_kbps), Some(dur)) = (fmt.get("tbr").and_then(|v| v.as_f64()), duration_sec) {
+        if tbr_kbps > 0.0 && dur > 0.0 {
+            return Some(((tbr_kbps * 1000.0 / 8.0) * dur) as u64);
+        }
+    }
+    None
+}
+
+/// Extracts `AvailableQuality`, duration, and estimated download sizes by resolution bracket from parsed yt-dlp JSON.
+pub fn parse_format_size_profile(parsed: &serde_json::Value) -> Option<FormatSizeProfile> {
+    let formats = parsed.get("formats")?.as_array()?;
+    let available = parse_available_quality_from_formats(formats)?;
+    let duration_sec = parsed.get("duration").and_then(|d| d.as_f64());
+
+    // Estimate audio stream footprint (typical best/m4a stream like format 140/251).
+    let mut best_audio_bytes = 0u64;
+    for f in formats {
+        let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
+        let acodec = f.get("acodec").and_then(|a| a.as_str()).unwrap_or("");
+        if vcodec == "none" && acodec != "none" && !acodec.is_empty() {
+            if let Some(sz) = estimate_format_bytes(f, duration_sec) {
+                if sz > best_audio_bytes {
+                    best_audio_bytes = sz;
+                }
+            }
+        }
+    }
+    if best_audio_bytes == 0 {
+        if let Some(dur) = duration_sec {
+            // Fallback ~128 kbps audio estimate
+            best_audio_bytes = (dur * 16_000.0) as u64;
+        }
+    }
+
+    // Brackets matching `--format-sort res,fps,+codec:vp9,+codec:avc,size,br`
+    let brackets: &[(u32, u32)] = &[
+        (1441, 2160),
+        (1081, 1440),
+        (721, 1080),
+        (481, 720),
+        (361, 480),
+        (1, 360),
+    ];
+
+    let mut tier_sizes = Vec::new();
+    for &(min_h, max_h) in brackets {
+        // Mirror format_sort preference: prefer vp9/avc https streams over av1 or m3u8 bloat when estimating
+        let mut selected_bytes: Option<(u8, u64)> = None;
+        for f in formats {
+            let ext = f.get("ext").and_then(|e| e.as_str()).unwrap_or("");
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
+            if ext == "mhtml" || vcodec == "images" || vcodec == "none" || vcodec.is_empty() {
+                continue;
+            }
+            let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if h < min_h || h > max_h {
+                continue;
+            }
+            let Some(v_bytes) = estimate_format_bytes(f, duration_sec) else {
+                continue;
+            };
+            let proto = f.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+            let is_direct = !proto.contains("m3u8");
+            let codec_rank: u8 = if vcodec.contains("vp9") || vcodec.contains("vp09") {
+                if is_direct { 4 } else { 2 }
+            } else if vcodec.contains("avc") {
+                if is_direct { 3 } else { 1 }
+            } else {
+                0
+            };
+            let total_bytes = v_bytes + best_audio_bytes;
+            match selected_bytes {
+                None => selected_bytes = Some((codec_rank, total_bytes)),
+                Some((best_rank, best_sz)) => {
+                    if codec_rank > best_rank || (codec_rank == best_rank && total_bytes > best_sz) {
+                        selected_bytes = Some((codec_rank, total_bytes));
+                    }
+                }
+            }
+        }
+        if let Some((_, sz)) = selected_bytes {
+            tier_sizes.push((max_h, sz));
+        }
+    }
+
+    Some(FormatSizeProfile {
+        available,
+        duration_sec,
+        tier_sizes,
+    })
+}
+
+/// Determines the safest maximum video height ceiling given video duration, estimated sizes,
+/// and free disk space (separate-stream remux requires ~2.2x source size + 512 MiB headroom).
+pub fn determine_safe_max_height(
+    duration_sec: Option<f64>,
+    tier_sizes: &[(u32, u64)],
+    free_disk_bytes: Option<u64>,
+) -> (Option<u32>, String) {
+    if let Ok(env_val) = std::env::var("AUTOSHORTS_YOUTUBE_MAX_HEIGHT") {
+        if let Ok(h) = env_val.trim().parse::<u32>() {
+            if h > 0 {
+                return (Some(h), format!("AUTOSHORTS_YOUTUBE_MAX_HEIGHT={h}"));
+            }
+        }
+    }
+
+    let allow_4k_longform = std::env::var("AUTOSHORTS_YOUTUBE_ALLOW_4K_LONGFORM")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false);
+
+    // Long podcasts (> 30 min) take 1+ hour and several GBs in 4K while AutoShorts renders 1080x1920 shorts.
+    let mut cap: Option<u32> = if !allow_4k_longform && duration_sec.unwrap_or(0.0) > 1800.0 {
+        Some(1080)
+    } else {
+        None
+    };
+    let mut reason = if cap == Some(1080) {
+        format!(
+            "long-form efficiency cap ({:.0}m > 30m)",
+            duration_sec.unwrap_or(0.0) / 60.0
+        )
+    } else {
+        "best available quality".to_string()
+    };
+
+    if let Some(free) = free_disk_bytes {
+        const REMUX_MULTIPLIER: f64 = 2.2;
+        const HEADROOM_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB buffer
+
+        if !tier_sizes.is_empty() {
+            let mut chosen: Option<(u32, u64)> = None;
+            for &(h, est_bytes) in tier_sizes {
+                if let Some(c) = cap {
+                    if h > c {
+                        continue;
+                    }
+                }
+                let required = (est_bytes as f64 * REMUX_MULTIPLIER) as u64 + HEADROOM_BYTES;
+                if required <= free {
+                    chosen = Some((h, est_bytes));
+                    break;
+                }
+            }
+
+            if let Some((h, est_bytes)) = chosen {
+                if cap.map(|c| h < c).unwrap_or(true) {
+                    // Only report disk-space downgrade if it stepped below the highest tier
+                    if let Some(&(top_h, _)) = tier_sizes.first() {
+                        if h < top_h && cap.map(|c| h < c).unwrap_or(true) {
+                            reason = format!(
+                                "disk-space guard ({:.2} GB free; {}p ~{:.2} GB fits 2.2x remux)",
+                                free as f64 / (1024.0 * 1024.0 * 1024.0),
+                                h,
+                                est_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            );
+                        }
+                    }
+                    cap = Some(h);
+                }
+            } else if let Some(&(lowest_h, _)) = tier_sizes.last() {
+                cap = Some(cap.map(|c| c.min(lowest_h)).unwrap_or(lowest_h));
+                reason = format!(
+                    "critical low disk space ({:.2} GB free)",
+                    free as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
+        } else if free < 3 * 1024 * 1024 * 1024 {
+            cap = Some(cap.map(|c| c.min(720)).unwrap_or(720));
+            reason = format!(
+                "low disk space guard ({:.2} GB free)",
+                free as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        } else if free < 10 * 1024 * 1024 * 1024 && duration_sec.unwrap_or(0.0) > 600.0 {
+            cap = Some(cap.map(|c| c.min(1080)).unwrap_or(1080));
+            reason = format!(
+                "disk-space safety guard ({:.2} GB free)",
+                free as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
+    }
+
+    (cap, reason)
+}
+
+/// Steps down the maximum target height after a remux/postprocessing failure.
+pub fn step_down_max_height(current: Option<u32>, available_max: Option<u32>) -> u32 {
+    let effective = current.or(available_max).unwrap_or(2160);
+    if effective > 1080 {
+        1080
+    } else if effective > 720 {
+        720
+    } else if effective > 480 {
+        480
+    } else {
+        360
+    }
+}
+
+/// Removes intermediate `.f*`, `.part`, `.ytdl`, `.temp.*` files matching `file_prefix` inside `target_dir`.
+/// Never removes completed `.mp4`/`.mkv`/`.webm` output files.
+pub fn cleanup_intermediate_download_files(target_dir: &Path, file_prefix: &str) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(target_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with(file_prefix) && is_intermediate_or_part_file(fname) {
+            if std::fs::remove_file(&path).is_ok() {
+                println!(
+                    "[YouTube Cleanup] Removed intermediate file after failed tier: {}",
+                    path.display()
+                );
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Queries yt-dlp metadata to determine available video quality and estimated format sizes.
+pub fn query_available_quality_with_sizes(
     ytdlp_path: &Path,
     normalized_url: &str,
     auth_mode: &YoutubeAuthMode,
-) -> Result<AvailableQuality, String> {
+) -> Result<FormatSizeProfile, String> {
     let strategy_chain = get_auth_strategy_chain(auth_mode);
     let mut last_err = String::new();
 
@@ -1083,10 +1796,8 @@ pub fn query_available_quality(
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                if let Some(formats) = parsed.get("formats").and_then(|f| f.as_array()) {
-                    if let Some(avail) = parse_available_quality_from_formats(formats) {
-                        return Ok(avail);
-                    }
+                if let Some(profile) = parse_format_size_profile(&parsed) {
+                    return Ok(profile);
                 }
             }
         }
@@ -1099,6 +1810,15 @@ pub fn query_available_quality(
     }
 
     Err(last_err)
+}
+
+/// Queries yt-dlp metadata to determine available video quality using the configured authentication strategy chain.
+pub fn query_available_quality(
+    ytdlp_path: &Path,
+    normalized_url: &str,
+    auth_mode: &YoutubeAuthMode,
+) -> Result<AvailableQuality, String> {
+    query_available_quality_with_sizes(ytdlp_path, normalized_url, auth_mode).map(|p| p.available)
 }
 
 /// Queries yt-dlp metadata to detect if higher video quality (> current_height) is available on YouTube.
@@ -1118,21 +1838,108 @@ pub fn detect_higher_quality_available(
     }
 }
 
-/// Runs yt-dlp to download the YouTube video with authenticated browser cookies, optional custom audio track selection, and robust post-download verification.
-/// Reliably selects the highest available resolution (including 1080p, 1440p, 4K/2160p+) with best audio.
-pub fn download_video_with_audio_track(
+/// Resolves the target maximum video height ceiling, honoring explicit user quality choices
+/// while blocking choices (such as 4K) that physically cannot fit separate-stream remuxing on disk.
+pub fn resolve_target_max_height(
+    explicit_max_height: Option<u32>,
+    duration_sec: Option<f64>,
+    tier_sizes: &[(u32, u64)],
+    free_disk_bytes: Option<u64>,
+) -> Result<(Option<u32>, String), String> {
+    let Some(req_h) = explicit_max_height.filter(|&h| h > 0) else {
+        return Ok(determine_safe_max_height(duration_sec, tier_sizes, free_disk_bytes));
+    };
+
+    const REMUX_MULTIPLIER: f64 = 2.2;
+    const HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+    let label = quality_label_for_height(req_h);
+
+    if let Some(free) = free_disk_bytes {
+        if let Some(&(matched_h, est_bytes)) = tier_sizes.iter().find(|&&(h, _)| h <= req_h) {
+            let required = (est_bytes as f64 * REMUX_MULTIPLIER) as u64 + HEADROOM_BYTES;
+            if required > free {
+                let req_gb = required as f64 / (1024.0 * 1024.0 * 1024.0);
+                let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                let advice = if req_h > 1080 {
+                    "Please choose Full HD (1080p) or free up space on the drive."
+                } else {
+                    "Please free up space on the drive before downloading."
+                };
+                return Err(format!(
+                    "Not enough free space in Downloads for {} remux (~{:.1} GB peak needed including temporary merge files, {:.2} GB free). {}",
+                    label, req_gb, free_gb, advice
+                ));
+            }
+            return Ok((
+                Some(req_h),
+                format!(
+                    "user selected {} ({:.2} GB free, {}p fits)",
+                    label,
+                    free as f64 / (1024.0 * 1024.0 * 1024.0),
+                    matched_h
+                ),
+            ));
+        }
+    }
+
+    Ok((Some(req_h), format!("user selected {}", label)))
+}
+
+/// Runs yt-dlp to download the YouTube video with live progress callbacks, authenticated browser cookies,
+/// optional custom audio track selection, and robust post-download verification.
+pub fn download_video_with_audio_track_progress<F>(
     url: &str,
     target_dir: &Path,
     audio_format_id: Option<&str>,
     browser_pref: Option<&str>,
     cookie_path_pref: Option<&str>,
-) -> Result<PathBuf, String> {
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(YoutubeDownloadProgress) + Send + Sync,
+{
+    download_video_with_options(
+        url,
+        target_dir,
+        audio_format_id,
+        None,
+        browser_pref,
+        cookie_path_pref,
+        on_progress,
+    )
+}
+
+/// Runs yt-dlp to download the YouTube video with live progress callbacks, authenticated browser cookies,
+/// optional custom audio track selection, optional explicit max resolution ceiling (`max_height_override`),
+/// and robust post-download verification.
+pub fn download_video_with_options<F>(
+    url: &str,
+    target_dir: &Path,
+    audio_format_id: Option<&str>,
+    max_height_override: Option<u32>,
+    browser_pref: Option<&str>,
+    cookie_path_pref: Option<&str>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(YoutubeDownloadProgress) + Send + Sync,
+{
     let ytdlp_path = crate::media::find_ytdlp_cmd().ok_or_else(|| {
         "yt-dlp executable was not found. Please ensure yt-dlp is installed and available on your PATH.".to_string()
     })?;
 
     std::fs::create_dir_all(target_dir)
         .map_err(|e| format!("Failed to create download target dir: {e}"))?;
+
+    on_progress(YoutubeDownloadProgress {
+        percent: 2.0,
+        stage: "probing".to_string(),
+        speed: None,
+        eta: None,
+        downloaded: None,
+        total: None,
+        status_text: "Checking disk space & best video quality...".to_string(),
+    });
 
     let normalized_url = normalize_youtube_url(url);
     let video_id = extract_video_id(&normalized_url);
@@ -1142,6 +1949,40 @@ pub fn download_video_with_audio_track(
     let audio_tag = audio_format_id
         .map(|aid| format!("_{}", aid.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
         .unwrap_or_default();
+
+    let free_disk = available_disk_bytes(target_dir);
+    println!(
+        "[YouTube Download] Target directory: {} (Free disk space: {})",
+        target_dir.display(),
+        free_disk
+            .map(|b| format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+
+    if let Some(free) = free_disk {
+        if free < 200 * 1024 * 1024 {
+            return Err(format!(
+                "Insufficient disk space in {} ({:.1} MB free). Free up space on this drive before downloading.",
+                target_dir.display(),
+                free as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+
+    // Query available quality + sizes once upfront if possible
+    let size_profile = query_available_quality_with_sizes(&ytdlp_path, &normalized_url, &auth_mode).ok();
+    let mut available_target = size_profile.as_ref().map(|p| p.available.clone());
+    let (initial_max_height, height_reason) = match &size_profile {
+        Some(p) => resolve_target_max_height(max_height_override, p.duration_sec, &p.tier_sizes, free_disk)?,
+        None => resolve_target_max_height(max_height_override, None, &[], free_disk)?,
+    };
+    println!(
+        "[YouTube Download] Format ceiling: {:?} ({})",
+        initial_max_height
+            .map(|h| format!("{h}p"))
+            .unwrap_or_else(|| "uncapped".to_string()),
+        height_reason
+    );
 
     // 0. Cache Inspection & Invalidation:
     if let Some(ref vid) = video_id {
@@ -1168,18 +2009,17 @@ pub fn download_video_with_audio_track(
                             .map(|s| s.version == QUALITY_CACHE_VERSION && s.width == cached_meta.width && s.height == cached_meta.height)
                             .unwrap_or(false);
 
-                        // Check if higher quality is available on YouTube
-                        let higher = query_available_quality(&ytdlp_path, &normalized_url, &auth_mode).ok();
-
-                        if let Some(ref avail) = higher {
-                            if avail.is_higher_than(cached_meta.width, cached_meta.height) {
+                        if let Some(ref avail) = available_target {
+                            let target_cap = initial_max_height.unwrap_or(u32::MAX);
+                            let upgrade_wanted = avail.max_height.min(target_cap) > cached_meta.height
+                                && avail.is_higher_than(cached_meta.width, cached_meta.height);
+                            if upgrade_wanted {
                                 println!(
-                                    "[YouTube Cache] Existing file {} ({}x{}) is lower quality than available ({}x{}). Invalidating cache to download highest quality.",
+                                    "[YouTube Cache] Existing file {} ({}x{}) is lower quality than target ({}p). Invalidating cache to upgrade.",
                                     candidate.display(),
                                     cached_meta.width,
                                     cached_meta.height,
-                                    avail.max_width,
-                                    avail.max_height
+                                    avail.max_height.min(target_cap)
                                 );
                                 let _ = std::fs::remove_file(candidate);
                                 let _ = std::fs::remove_file(quality_metadata_path(target_dir, vid));
@@ -1189,7 +2029,7 @@ pub fn download_video_with_audio_track(
 
                         // Not invalidated: valid cache hit!
                         println!(
-                            "[YouTube Cache] Valid cache hit: Existing file {} already satisfies highest available resolution ({}x{}). Reusing.",
+                            "[YouTube Cache] Valid cache hit: Existing file {} already satisfies target resolution ({}x{}). Reusing.",
                             candidate.display(),
                             cached_meta.width,
                             cached_meta.height
@@ -1198,10 +2038,19 @@ pub fn download_video_with_audio_track(
                             let _ = save_quality_metadata(
                                 &cached_meta,
                                 FormatFallbackTier::BestSeparateMp4,
-                                higher.as_ref().map(|a| a.max_height),
+                                available_target.as_ref().map(|a| a.max_height),
                                 target_dir,
                             );
                         }
+                        on_progress(YoutubeDownloadProgress {
+                            percent: 100.0,
+                            stage: "complete".to_string(),
+                            speed: None,
+                            eta: None,
+                            downloaded: Some(format_bytes_human(cached_meta.file_size_bytes)),
+                            total: Some(format_bytes_human(cached_meta.file_size_bytes)),
+                            status_text: "Found cached video at target quality!".to_string(),
+                        });
                         return Ok(candidate.clone());
                     }
                 }
@@ -1214,14 +2063,16 @@ pub fn download_video_with_audio_track(
     } else {
         format!("AutoShorts_%(id)s{audio_tag}")
     };
+    let cleanup_prefix = if let Some(ref vid) = video_id {
+        format!("AutoShorts_{vid}{audio_tag}")
+    } else {
+        "AutoShorts_".to_string()
+    };
     let output_template = target_dir.join(format!("{}.%(ext)s", file_prefix));
     let output_template_str = output_template.to_string_lossy().to_string();
 
     let mut last_stderr = String::new();
     let mut attempted_auths: Vec<String> = Vec::new();
-
-    // Query available quality once upfront if possible, to know target resolution
-    let mut available_target = query_available_quality(&ytdlp_path, &normalized_url, &auth_mode).ok();
 
     for auth in &strategy_chain {
         let auth_label = match auth {
@@ -1234,22 +2085,27 @@ pub fn download_video_with_audio_track(
 
         let mut auth_failed_with_challenge = false;
         let mut fallback_candidate: Option<(PathBuf, DownloadedQualityMetadata, FormatFallbackTier)> = None;
+        let mut current_max_height = initial_max_height;
 
         for tier in FormatFallbackTier::all() {
             println!(
-                "[YouTube Download] Attempting auth: '{}', Tier: {}",
+                "[YouTube Download] Attempting auth: '{}', Tier: {} (max_height={:?})",
                 auth_label,
-                tier.description()
+                tier.description(),
+                current_max_height
             );
 
-            let format_str = if let Some(aid) = audio_format_id {
-                build_format_selector(Some(aid))
-            } else {
-                tier.format_selector().to_string()
-            };
+            let format_str = build_tier_format_selector(*tier, audio_format_id, current_max_height);
 
             let mut args: Vec<String> = vec![
                 "--ignore-config".to_string(),
+                "--no-update".to_string(),
+                "--newline".to_string(),
+                "--progress".to_string(),
+                "--progress-template".to_string(),
+                "download:YT_PROGRESS|dl|%(progress.status)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.vcodec)s|%(info.acodec)s".to_string(),
+                "--progress-template".to_string(),
+                "postprocess:YT_PROGRESS|pp|%(progress.status)s|%(progress.postprocessor)s".to_string(),
             ];
             args.extend(build_network_args());
             args.extend(build_extractor_args());
@@ -1292,20 +2148,27 @@ pub fn download_video_with_audio_track(
                 sanitize_args_for_logging(&args)
             );
 
-            let output = match Command::new(&ytdlp_path).args(&args).output() {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to execute yt-dlp binary at {}: {}",
-                        ytdlp_path.display(),
-                        e
-                    ));
-                }
-            };
+            on_progress(YoutubeDownloadProgress {
+                percent: 5.0,
+                stage: "starting".to_string(),
+                speed: None,
+                eta: None,
+                downloaded: None,
+                total: None,
+                status_text: format!(
+                    "Starting {}...",
+                    current_max_height
+                        .map(|h| format!("up to {h}p download"))
+                        .unwrap_or_else(|| "video download".to_string())
+                ),
+            });
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            last_stderr = stderr.to_string();
+            let needs_merge = tier.merge_output_format().is_some();
+            let output = run_ytdlp_with_progress(&ytdlp_path, &args, needs_merge, &on_progress)?;
+
+            let stdout = output.stdout.as_str();
+            let stderr = output.stderr.as_str();
+            last_stderr = output.stderr.clone();
 
             if output.status.success() {
                 let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1376,21 +2239,31 @@ pub fn download_video_with_audio_track(
                         available_target = query_available_quality(&ytdlp_path, &normalized_url, auth).ok();
                     }
 
-                    // Check if downloaded stream achieves the available highest quality
+                    // Check if downloaded stream achieves the effective target height
+                    let effective_avail_max = match (available_target.as_ref(), current_max_height) {
+                        (Some(avail), Some(cap)) => avail.max_height.min(cap),
+                        (Some(avail), None) => avail.max_height,
+                        (None, Some(cap)) => cap,
+                        (None, None) => 0,
+                    };
                     let higher_exists = if let Some(ref avail) = available_target {
-                        avail.is_higher_than(meta.width, meta.height)
+                        if let Some(cap) = current_max_height {
+                            meta.height < avail.max_height.min(cap)
+                        } else {
+                            avail.is_higher_than(meta.width, meta.height)
+                        }
                     } else {
                         false
                     };
 
-                    if (higher_exists || (meta.height <= 480 && available_target.as_ref().map(|a| a.max_height >= 720).unwrap_or(false)))
+                    if (higher_exists || (meta.height <= 480 && effective_avail_max >= 720))
                         && *tier == FormatFallbackTier::BestSeparateMp4
                     {
-                        // Tier 1 (MP4) produced a lower resolution than available (e.g. 4K/1080p VP9/AV1 couldn't remux into MP4).
+                        // Tier 1 (MP4) produced a lower resolution than target.
                         // Keep Tier 1 as fallback_candidate and attempt Tier 2 (MKV).
                         println!(
-                            "[YouTube Download] Tier 1 MP4 downloaded {}x{} (meta: {:?}), but higher resolution is available ({:?}). Trying Tier 2 MKV for full resolution...",
-                            meta.width, meta.height, format_meta_line, available_target.as_ref().map(|a| a.max_height)
+                            "[YouTube Download] Tier 1 MP4 downloaded {}x{} (meta: {:?}), but higher target resolution is available ({}p). Trying Tier 2 MKV...",
+                            meta.width, meta.height, format_meta_line, effective_avail_max
                         );
                         fallback_candidate = Some((downloaded_file, meta, *tier));
                         continue;
@@ -1426,6 +2299,15 @@ pub fn download_video_with_audio_track(
                         available_target.as_ref().map(|a| a.max_height),
                         target_dir,
                     );
+                    on_progress(YoutubeDownloadProgress {
+                        percent: 100.0,
+                        stage: "complete".to_string(),
+                        speed: None,
+                        eta: None,
+                        downloaded: Some(format_bytes_human(meta.file_size_bytes)),
+                        total: Some(format_bytes_human(meta.file_size_bytes)),
+                        status_text: format!("Download complete ({}x{})!", meta.width, meta.height),
+                    });
                     return Ok(downloaded_file);
                 }
             } else {
@@ -1440,6 +2322,22 @@ pub fn download_video_with_audio_track(
                 if is_bot_verification_error(&stderr) || is_cookie_lock_or_access_error(&stderr).0 {
                     auth_failed_with_challenge = true;
                     break;
+                }
+
+                // Clean up failed intermediate stream/temp/part files and step down resolution if postprocessing/disk failed
+                if is_postprocessing_or_disk_error(&stderr) {
+                    cleanup_intermediate_download_files(target_dir, &cleanup_prefix);
+                    let next_h = step_down_max_height(
+                        current_max_height,
+                        available_target.as_ref().map(|a| a.max_height),
+                    );
+                    println!(
+                        "[YouTube Download] Postprocessing/conversion failed (free space now {:?}). Stepping down next tier max height to {}p.",
+                        available_disk_bytes(target_dir)
+                            .map(|b| format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))),
+                        next_h
+                    );
+                    current_max_height = Some(next_h);
                 }
             }
         }
@@ -1457,6 +2355,18 @@ pub fn download_video_with_audio_track(
                 available_target.as_ref().map(|a| a.max_height),
                 target_dir,
             );
+            on_progress(YoutubeDownloadProgress {
+                percent: 100.0,
+                stage: "complete".to_string(),
+                speed: None,
+                eta: None,
+                downloaded: Some(format_bytes_human(fallback_meta.file_size_bytes)),
+                total: Some(format_bytes_human(fallback_meta.file_size_bytes)),
+                status_text: format!(
+                    "Download complete ({}x{})!",
+                    fallback_meta.width, fallback_meta.height
+                ),
+            });
             return Ok(fallback_file);
         }
 
@@ -1468,7 +2378,26 @@ pub fn download_video_with_audio_track(
         }
     }
 
+    cleanup_intermediate_download_files(target_dir, &cleanup_prefix);
     Err(format_actionable_error(&last_stderr, &attempted_auths))
+}
+
+/// Runs yt-dlp to download the YouTube video with authenticated browser cookies, optional custom audio track selection, and robust post-download verification.
+pub fn download_video_with_audio_track(
+    url: &str,
+    target_dir: &Path,
+    audio_format_id: Option<&str>,
+    browser_pref: Option<&str>,
+    cookie_path_pref: Option<&str>,
+) -> Result<PathBuf, String> {
+    download_video_with_audio_track_progress(
+        url,
+        target_dir,
+        audio_format_id,
+        browser_pref,
+        cookie_path_pref,
+        |_| {},
+    )
 }
 
 /// Backwards-compatible 4-parameter wrapper for downloading YouTube video with default best audio.
@@ -2206,6 +3135,17 @@ mod tests {
                 bitrate_kbps: Some(128.0),
             }],
             default_audio_format_id: Some("251-hi".to_string()),
+            available_qualities: vec![
+                VideoQualityOption {
+                    height: 2160,
+                    label: "4K (2160p)".to_string(),
+                },
+                VideoQualityOption {
+                    height: 1080,
+                    label: "Full HD (1080p)".to_string(),
+                },
+            ],
+            best_quality_label: Some("4K (2160p)".to_string()),
         };
 
         let json = serde_json::to_string(&probe).unwrap();
@@ -2214,6 +3154,8 @@ mod tests {
         assert!(json.contains("\"defaultAudioFormatId\":\"251-hi\""), "Expected camelCase defaultAudioFormatId, got {}", json);
         assert!(json.contains("\"formatId\":\"251-hi\""), "Expected camelCase formatId, got {}", json);
         assert!(json.contains("\"isOriginal\":true"), "Expected camelCase isOriginal, got {}", json);
+        assert!(json.contains("\"availableQualities\":["), "Expected camelCase availableQualities, got {}", json);
+        assert!(json.contains("\"bestQualityLabel\":\"4K (2160p)\""), "Expected camelCase bestQualityLabel, got {}", json);
     }
 
     #[test]
@@ -2268,5 +3210,212 @@ mod tests {
     fn test_download_video_signatures_compile() {
         let _fn4: fn(&str, &Path, Option<&str>, Option<&str>) -> Result<PathBuf, String> = download_video;
         let _fn5: fn(&str, &Path, Option<&str>, Option<&str>, Option<&str>) -> Result<PathBuf, String> = download_video_with_audio_track;
+    }
+
+    #[test]
+    fn test_build_tier_format_selector_respects_tier3_and_height_cap() {
+        // Tier 1 with audio track "140" and 1080p height cap
+        let t1 = build_tier_format_selector(FormatFallbackTier::BestSeparateMp4, Some("140"), Some(1080));
+        assert!(t1.contains("bestvideo[height<=1080]+140"));
+
+        // Tier 3 (BestCombined) must NOT force separate bestvideo+140 merge even if audio_format_id="140" is supplied
+        let t3 = build_tier_format_selector(FormatFallbackTier::BestCombined, Some("140"), Some(1080));
+        assert!(!t3.contains("bestvideo+140"));
+        assert!(t3.contains("best[ext=mp4][height<=1080]"));
+        assert!(t3.contains("/best"));
+    }
+
+    #[test]
+    fn test_is_postprocessing_or_disk_error_and_actionable_message() {
+        let stderr = "WARNING: Your yt-dlp version is older than 90 days!\nERROR: Postprocessing: Conversion failed!";
+        assert!(is_postprocessing_or_disk_error(stderr));
+
+        let msg = format_actionable_error(stderr, &["Unauthenticated".to_string()]);
+        assert!(msg.contains("YouTube Remux / Postprocessing Failed"));
+        assert!(msg.contains("2.2x"));
+
+        assert!(!is_postprocessing_or_disk_error("ERROR: Video unavailable"));
+    }
+
+    #[test]
+    fn test_parse_format_size_profile_and_safe_max_height() {
+        let fixture = serde_json::json!({
+            "id": "Jd80_EKVb1A",
+            "duration": 4598.0,
+            "formats": [
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 74407060},
+                {"format_id": "248", "ext": "webm", "height": 1080, "width": 1920, "vcodec": "vp9", "protocol": "https", "filesize": 510373724},
+                {"format_id": "271", "ext": "webm", "height": 1440, "width": 2560, "vcodec": "vp9", "protocol": "https", "filesize": 1449551462},
+                {"format_id": "313", "ext": "webm", "height": 2160, "width": 3840, "vcodec": "vp9", "protocol": "https", "filesize": 4481652413u64}
+            ]
+        });
+
+        let profile = parse_format_size_profile(&fixture).expect("must parse profile");
+        assert_eq!(profile.available.max_height, 2160);
+        assert_eq!(profile.duration_sec, Some(4598.0));
+        assert!(profile.tier_sizes.iter().any(|&(h, sz)| h == 2160 && sz > 4_000_000_000));
+        assert!(profile.tier_sizes.iter().any(|&(h, sz)| h == 1080 && sz < 700_000_000));
+
+        // 7.84 GB free disk space + 76-min longform video -> must pick 1080p (~584 MB), NEVER 4K (4.55 GB -> 10.5 GB peak > 7.84 GB!)
+        let free_7_84gb = (7.84 * 1024.0 * 1024.0 * 1024.0) as u64;
+        let (cap_long, _reason) = determine_safe_max_height(profile.duration_sec, &profile.tier_sizes, Some(free_7_84gb));
+        assert_eq!(cap_long, Some(1080));
+
+        // Even for a 20-min video (<= 30m) on a tight 7.84 GB disk, 4K requires 10.5 GB peak so disk guard must reject 4K -> picks 1440p
+        let (cap_disk_tight, _) = determine_safe_max_height(Some(1200.0), &profile.tier_sizes, Some(free_7_84gb));
+        assert_eq!(cap_disk_tight, Some(1440));
+
+        // Short 60s video (~20 MB 4K) on 7.84 GB disk -> fits easily -> allows full 2160p
+        let short_sizes = vec![(2160, 20_000_000), (1080, 6_000_000)];
+        let (cap_short, _) = determine_safe_max_height(Some(60.0), &short_sizes, Some(free_7_84gb));
+        assert!(cap_short.is_none() || cap_short == Some(2160));
+    }
+
+    #[test]
+    fn test_step_down_max_height_and_cleanup_intermediate() {
+        assert_eq!(step_down_max_height(None, Some(2160)), 1080);
+        assert_eq!(step_down_max_height(Some(1440), None), 1080);
+        assert_eq!(step_down_max_height(Some(1080), None), 720);
+        assert_eq!(step_down_max_height(Some(720), None), 480);
+        assert_eq!(step_down_max_height(Some(480), None), 360);
+
+        let dir = std::env::temp_dir().join(format!("autoshorts_yt_cleanup_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part1 = dir.join("AutoShorts_Jd80_EKVb1A_140.f313.webm");
+        let part2 = dir.join("AutoShorts_Jd80_EKVb1A_140.f140.m4a.part");
+        let temp_mux = dir.join("AutoShorts_Jd80_EKVb1A_140.temp.mp4");
+        let completed_other = dir.join("AutoShorts_other123.mp4");
+        for p in [&part1, &part2, &temp_mux, &completed_other] {
+            std::fs::write(p, b"data").unwrap();
+        }
+
+        let removed = cleanup_intermediate_download_files(&dir, "AutoShorts_Jd80_EKVb1A_140");
+        assert_eq!(removed, 3);
+        assert!(!part1.exists());
+        assert!(!part2.exists());
+        assert!(!temp_mux.exists());
+        assert!(completed_other.exists(), "Completed unrelated files must never be removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_available_disk_bytes_returns_positive_on_valid_dir() {
+        let dir = std::env::temp_dir();
+        if let Some(free) = available_disk_bytes(&dir) {
+            assert!(free > 0, "Temp drive should report non-zero free bytes");
+        }
+    }
+
+    #[test]
+    fn test_parse_ytdlp_progress_line_all_stages() {
+        // 1. Video stream download line (mapped to 0%..85%)
+        let vid_line = "YT_PROGRESS|dl|downloading| 50.0%|  5.20MiB/s|00:45|262144000|524288000|NA|vp9|none";
+        let vid_prog = parse_ytdlp_progress_line(vid_line, true).expect("must parse video progress");
+        assert!((vid_prog.percent - 42.5).abs() < 0.01);
+        assert_eq!(vid_prog.stage, "downloading_video");
+        assert_eq!(vid_prog.speed.as_deref(), Some("5.20MiB/s"));
+        assert_eq!(vid_prog.eta.as_deref(), Some("00:45"));
+        assert_eq!(vid_prog.downloaded.as_deref(), Some("250.0 MiB"));
+        assert_eq!(vid_prog.total.as_deref(), Some("500.0 MiB"));
+
+        // 2. Audio stream download line (mapped to 85%..95%)
+        let aud_line = "YT_PROGRESS|dl|downloading| 50.0%|  1.50MiB/s|00:10|36700160|73400320|NA|none|mp4a.40.2";
+        let aud_prog = parse_ytdlp_progress_line(aud_line, true).expect("must parse audio progress");
+        assert!((aud_prog.percent - 90.0).abs() < 0.01);
+        assert_eq!(aud_prog.stage, "downloading_audio");
+
+        // 3. Combined progressive stream (Tier 3: needs_merge = false, mapped to 0%..98%)
+        let comb_line = "YT_PROGRESS|dl|downloading|100.0%|  4.00MiB/s|00:00|104857600|104857600|NA|avc1|mp4a.40.2";
+        let comb_prog = parse_ytdlp_progress_line(comb_line, false).expect("must parse combined progress");
+        assert!((comb_prog.percent - 98.0).abs() < 0.01);
+        assert_eq!(comb_prog.stage, "downloading");
+
+        // 4. FFmpeg Merger postprocess lines
+        let pp_start = parse_ytdlp_progress_line("YT_PROGRESS|pp|started|Merger", true).unwrap();
+        assert_eq!(pp_start.stage, "merging");
+        assert!((pp_start.percent - 96.0).abs() < 0.01);
+
+        let pp_move = parse_ytdlp_progress_line("YT_PROGRESS|pp|started|MoveFiles", true).unwrap();
+        assert_eq!(pp_move.stage, "finalizing");
+        assert!((pp_move.percent - 99.0).abs() < 0.01);
+
+        // 5. Non-progress lines must be ignored
+        assert!(parse_ytdlp_progress_line("FORMAT_META:vp9|1920x1080|24|mp4a.40.2|248+140|mp4", true).is_none());
+        assert!(parse_ytdlp_progress_line(r"C:\Users\naksh\Downloads\AutoShorts_abc.mp4", true).is_none());
+    }
+
+    #[test]
+    fn test_parse_video_quality_options_no_sizes_and_best_detection() {
+        // Case 1: 4K landscape video -> returns Best="4K (2160p)" and choices [4K (2160p), Full HD (1080p)]
+        let formats_4k = vec![
+            serde_json::json!({ "format_id": "313", "ext": "webm", "vcodec": "vp9", "width": 3840, "height": 2160, "filesize": 4_481_652_413u64 }),
+            serde_json::json!({ "format_id": "248", "ext": "webm", "vcodec": "vp9", "width": 1920, "height": 1080, "filesize": 510_000_000u64 }),
+            serde_json::json!({ "format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 74_407_060u64 }),
+        ];
+        let (opts_4k, best_4k) = parse_video_quality_options_from_formats(&formats_4k);
+        assert_eq!(best_4k.as_deref(), Some("4K (2160p)"));
+        assert_eq!(
+            opts_4k,
+            vec![
+                VideoQualityOption { height: 2160, label: "4K (2160p)".to_string() },
+                VideoQualityOption { height: 1080, label: "Full HD (1080p)".to_string() },
+            ]
+        );
+        // Must NEVER include file size units in labels
+        for opt in &opts_4k {
+            assert!(!opt.label.contains("GB") && !opt.label.contains("MB"), "Unexpected size in label: {}", opt.label);
+        }
+
+        // Case 2: 2K (1440p) landscape video -> returns Best="2K (1440p)" and choices [2K (1440p), Full HD (1080p)]
+        let formats_2k = vec![
+            serde_json::json!({ "format_id": "271", "ext": "webm", "vcodec": "vp9", "width": 2560, "height": 1440 }),
+            serde_json::json!({ "format_id": "137", "ext": "mp4", "vcodec": "avc1", "width": 1920, "height": 1080 }),
+        ];
+        let (opts_2k, best_2k) = parse_video_quality_options_from_formats(&formats_2k);
+        assert_eq!(best_2k.as_deref(), Some("2K (1440p)"));
+        assert_eq!(
+            opts_2k,
+            vec![
+                VideoQualityOption { height: 1440, label: "2K (1440p)".to_string() },
+                VideoQualityOption { height: 1080, label: "Full HD (1080p)".to_string() },
+            ]
+        );
+
+        // Case 3: Portrait 1080p Short (1080x1920) -> short side 1080 => Full HD (1080p), not 2K!
+        let formats_portrait_hd = vec![
+            serde_json::json!({ "format_id": "248", "ext": "webm", "vcodec": "vp9", "width": 1080, "height": 1920 }),
+        ];
+        let (opts_phd, best_phd) = parse_video_quality_options_from_formats(&formats_portrait_hd);
+        assert_eq!(best_phd.as_deref(), Some("Full HD (1080p)"));
+        assert_eq!(opts_phd.len(), 1);
+        assert_eq!(opts_phd[0].height, 1920);
+        assert_eq!(opts_phd[0].label, "Full HD (1080p)");
+    }
+
+    #[test]
+    fn test_resolve_target_max_height_respects_user_choice_and_blocks_impossible_4k_disk() {
+        let tier_sizes = vec![
+            (2160, 4_556_059_473u64), // ~4.24 GiB -> needs ~10.5 GB remux headroom
+            (1080, 584_407_060u64),   // ~557 MiB -> needs ~1.7 GB remux headroom
+        ];
+        let free_7_84gb = (7.84 * 1024.0 * 1024.0 * 1024.0) as u64;
+        let free_20gb = 20u64 * 1024 * 1024 * 1024;
+
+        // Explicit 4K on tight 7.84 GB drive -> fails upfront cleanly advising Full HD (1080p)
+        let err_4k_tight = resolve_target_max_height(Some(2160), Some(4598.0), &tier_sizes, Some(free_7_84gb))
+            .expect_err("4K on 7.84 GB free drive must fail upfront before exhausting disk");
+        assert!(err_4k_tight.contains("Full HD (1080p)"));
+
+        // Explicit Full HD on 7.84 GB drive -> allowed and capped at 1080
+        let (ok_1080, _) = resolve_target_max_height(Some(1080), Some(4598.0), &tier_sizes, Some(free_7_84gb))
+            .expect("1080p on 7.84 GB drive must be allowed");
+        assert_eq!(ok_1080, Some(1080));
+
+        // Explicit 4K on spacious 20 GB drive -> honored even if video > 30 min (no silent 1080p downgrade)
+        let (ok_4k_spacious, _) = resolve_target_max_height(Some(2160), Some(4598.0), &tier_sizes, Some(free_20gb))
+            .expect("Explicit 4K on spacious drive must be honored");
+        assert_eq!(ok_4k_spacious, Some(2160));
     }
 }
